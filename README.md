@@ -27,11 +27,11 @@ Work in progress. Planned milestones:
 main.go             (planned) reads the script, creates the loop and V8, runs both
 internal/
   eventloop/        the event loop (the libuv part): timers, clock, polling
-  netio/            (planned) non-blocking TCP on top of the loop
+  tcp/              (in progress) non-blocking TCP on top of the loop
   bindings/         (planned) the JavaScript API, built with V8 function templates
 ```
 
-Dependencies should go one way: `main → bindings → netio → eventloop`.
+Dependencies should go one way: `main → bindings → tcp → eventloop`.
 
 ## Requirements
 
