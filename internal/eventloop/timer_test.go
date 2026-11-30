@@ -1,9 +1,9 @@
 package eventloop
 
 import (
-	"errors"
 	"math"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -17,17 +17,13 @@ func TestAddTimeoutMaxBoundary(t *testing.T) {
 	}
 	// max timeout
 	timeout := (1<<31 - 1) * time.Millisecond
-	h1 := l.AddTimeout(timeout, func() error {
-		return nil
-	})
+	h1 := l.AddTimeout(timeout, func() {})
 	if h1.t.timeout != timeout {
 		t.Fatalf("got timeout %v, want %v", h1.t.timeout, timeout)
 	}
 	// 1 ms above the timeout clamps to 1 ms
 	timeout2 := (1 << 31) * time.Millisecond
-	h2 := l.AddTimeout(timeout2, func() error {
-		return nil
-	})
+	h2 := l.AddTimeout(timeout2, func() {})
 	if h2.t.timeout != time.Millisecond {
 		t.Fatalf("got timeout %v, want %v", h2.t.timeout, time.Millisecond)
 	}
@@ -50,19 +46,14 @@ func TestAddTimeoutClampsNonPositiveTimeout(t *testing.T) {
 				return 0
 			}
 			runs := 0
-			l.AddTimeout(tt.timeout, func() error {
+			l.AddTimeout(tt.timeout, func() {
 				runs++
-				return nil
 			})
-			if err := l.runDueTimers(time.Duration(0)); err != nil {
-				t.Fatal(err)
-			}
+			l.runDueTimers(time.Duration(0))
 			if runs != 0 {
 				t.Fatalf("got %d runs, want 0", runs)
 			}
-			if err := l.runDueTimers(time.Millisecond); err != nil {
-				t.Fatal(err)
-			}
+			l.runDueTimers(time.Millisecond)
 			if runs != 1 {
 				t.Fatalf("got %d runs, want 1", runs)
 			}
@@ -77,34 +68,31 @@ func TestClampedTimeoutsRunInInsertionOrder(t *testing.T) {
 		return 0
 	}
 	events := make([]int, 0)
-	l.AddTimeout(0, func() error {
+	l.AddTimeout(0, func() {
 		events = append(events, 1)
-		return nil
 	})
-	l.AddTimeout(-5*time.Millisecond, func() error {
+	l.AddTimeout(-5*time.Millisecond, func() {
 		events = append(events, 2)
-		return nil
 	})
-	if err := l.runDueTimers(time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
+	l.runDueTimers(time.Millisecond)
 	if !slices.Equal(events, []int{1, 2}) {
 		t.Fatalf("got events %v, want [1 2]", events)
 	}
 }
 
-func runDueTimersWithTimeout(t *testing.T, l *Loop, now time.Duration) error {
+// runDueTimersWithTimeout runs runDueTimers on another goroutine and fails
+// the test if it doesn't return within 2 seconds.
+func runDueTimersWithTimeout(t *testing.T, l *Loop, now time.Duration) {
 	t.Helper()
-	done := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
-		done <- l.runDueTimers(now)
+		l.runDueTimers(now)
+		close(done)
 	}()
 	select {
-	case err := <-done:
-		return err
+	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("runDueTimers did not return")
-		return nil
 	}
 }
 
@@ -116,13 +104,10 @@ func TestAddIntervalClampsZeroTimeout(t *testing.T) {
 		return 0
 	}
 	runs := 0
-	l.AddInterval(0, func() error {
+	l.AddInterval(0, func() {
 		runs++
-		return nil
 	})
-	if err := runDueTimersWithTimeout(t, l, time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
+	runDueTimersWithTimeout(t, l, time.Millisecond)
 	if runs != 1 {
 		t.Fatalf("got %d runs, want 1", runs)
 	}
@@ -134,16 +119,13 @@ func TestAddTimeoutHugeTimeoutDoesNotOverflow(t *testing.T) {
 		return 0
 	}
 	runs := 0
-	h := l.AddTimeout(math.MaxInt64, func() error {
+	h := l.AddTimeout(math.MaxInt64, func() {
 		runs++
-		return nil
 	})
 	if h.t.timeout != time.Millisecond {
 		t.Fatalf("got timeout %v, want %v", h.t.timeout, time.Millisecond)
 	}
-	if err := l.runDueTimers(time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
+	l.runDueTimers(time.Millisecond)
 	if runs != 1 {
 		t.Fatalf("got %d runs, want 1", runs)
 	}
@@ -159,9 +141,8 @@ func TestRunDueTimersRunsDueTimersInOrder(t *testing.T) {
 	}
 	var events []int
 	add := func(id int, timeout time.Duration) {
-		l.AddTimeout(timeout, func() error {
+		l.AddTimeout(timeout, func() {
 			events = append(events, id)
-			return nil
 		})
 	}
 	add(1, 0*time.Millisecond)
@@ -169,9 +150,7 @@ func TestRunDueTimersRunsDueTimersInOrder(t *testing.T) {
 	add(3, 5*time.Millisecond)
 	add(4, 0*time.Millisecond)
 
-	if err := l.runDueTimers(5 * time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
+	l.runDueTimers(5 * time.Millisecond)
 	expectedEvents := []int{1, 4, 3}
 	if !slices.Equal(events, expectedEvents) {
 		t.Fatalf("got events %v, want %v", events, expectedEvents)
@@ -189,13 +168,11 @@ func TestAddTimeoutWorksInsideAddTimeoutCallback(t *testing.T) {
 	runs := 0
 	var a *Timer
 	var b *Timer
-	a = l.AddTimeout(1*time.Millisecond, func() error {
+	a = l.AddTimeout(1*time.Millisecond, func() {
 		runs++
-		b = l.AddTimeout(1*time.Millisecond, func() error {
+		b = l.AddTimeout(1*time.Millisecond, func() {
 			runs++
-			return nil
 		})
-		return nil
 	})
 	if len(l.timers) != 1 {
 		t.Fatalf("got %d timers, want 1", len(l.timers))
@@ -204,9 +181,7 @@ func TestAddTimeoutWorksInsideAddTimeoutCallback(t *testing.T) {
 		t.Fatalf("got timer id %d, want %d", l.timers[0].id, a.ID())
 	}
 	offset = 1 * time.Millisecond
-	if err := l.runDueTimers(offset); err != nil {
-		t.Fatal(err)
-	}
+	l.runDueTimers(offset)
 	if len(l.timers) != 1 {
 		t.Fatalf("got %d timers, want 1", len(l.timers))
 	}
@@ -217,9 +192,7 @@ func TestAddTimeoutWorksInsideAddTimeoutCallback(t *testing.T) {
 		t.Fatalf("got %d runs, want 1", runs)
 	}
 	offset = 2 * time.Millisecond
-	if err := l.runDueTimers(offset); err != nil {
-		t.Fatal(err)
-	}
+	l.runDueTimers(offset)
 	if runs != 2 {
 		t.Fatalf("got %d runs, want 2", runs)
 	}
@@ -232,14 +205,12 @@ func TestRunDueTimersDoesNotAllocate(t *testing.T) {
 	l.now = func() time.Duration {
 		return offset
 	}
-	l.AddInterval(time.Millisecond, func() error { return nil })
-	l.AddInterval(time.Millisecond, func() error { return nil })
-	l.AddInterval(time.Millisecond, func() error { return nil })
+	l.AddInterval(time.Millisecond, func() {})
+	l.AddInterval(time.Millisecond, func() {})
+	l.AddInterval(time.Millisecond, func() {})
 	allocs := testing.AllocsPerRun(100, func() {
 		offset += time.Millisecond
-		if err := l.runDueTimers(offset); err != nil {
-			t.Fatal(err)
-		}
+		l.runDueTimers(offset)
 	})
 	if allocs != 0 {
 		t.Fatalf("got %v allocs, want 0", allocs)
@@ -255,9 +226,8 @@ func TestEqualDeadlinesRunInInsertionOrder(t *testing.T) {
 	}
 	var events []int
 	add := func(id int, timeout time.Duration) {
-		l.AddTimeout(timeout, func() error {
+		l.AddTimeout(timeout, func() {
 			events = append(events, id)
-			return nil
 		})
 	}
 	add(1, 2*time.Millisecond)
@@ -265,9 +235,7 @@ func TestEqualDeadlinesRunInInsertionOrder(t *testing.T) {
 	add(3, 1*time.Millisecond)
 	add(4, 2*time.Millisecond)
 
-	if err := l.runDueTimers(5 * time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
+	l.runDueTimers(5 * time.Millisecond)
 	expectedEvents := []int{2, 3, 1, 4}
 	if !slices.Equal(events, expectedEvents) {
 		t.Fatalf("got events %v, want %v", events, expectedEvents)
@@ -283,15 +251,12 @@ func TestRunDueTimersReschedulesRepeatingTimer(t *testing.T) {
 	l.now = func() time.Duration {
 		return offset
 	}
-	l.AddInterval(time.Millisecond, func() error {
+	l.AddInterval(time.Millisecond, func() {
 		runs++
 		offset += time.Millisecond
-		return nil
 	})
 	for range 5 {
-		if err := l.runDueTimers(5 * time.Millisecond); err != nil {
-			t.Fatal(err)
-		}
+		l.runDueTimers(5 * time.Millisecond)
 	}
 	if runs != 5 {
 		t.Fatalf("got %d runs, want 5", runs)
@@ -305,49 +270,19 @@ func TestRescheduledIntervalRunsAfterTimersWithSameDeadline(t *testing.T) {
 		return offset
 	}
 	events := ""
-	l.AddInterval(time.Millisecond, func() error {
+	l.AddInterval(time.Millisecond, func() {
 		events += "A"
-		return nil
 	})
-	l.AddTimeout(2*time.Millisecond, func() error {
+	l.AddTimeout(2*time.Millisecond, func() {
 		events += "B"
-		return nil
 	})
 	offset = time.Millisecond
-	if err := l.runDueTimers(offset); err != nil {
-		t.Fatal(err)
-	}
+	l.runDueTimers(offset)
 	offset = 2 * time.Millisecond
-	if err := l.runDueTimers(offset); err != nil {
-		t.Fatal(err)
-	}
+	l.runDueTimers(offset)
 	// A is re-inserted at 2ms after B, so B runs first.
 	if events != "ABA" {
 		t.Fatalf("got events %s, want ABA", events)
-	}
-}
-
-// Errors
-
-func TestRunDueTimersStopsWhenTimerReturnsError(t *testing.T) {
-	loop := newTestLoop(t)
-	expectedError := errors.New("timer error")
-	loop.now = func() time.Duration {
-		return 0
-	}
-	loop.AddTimeout(time.Millisecond, func() error {
-		return expectedError
-	})
-	secondTimerRan := false
-	loop.AddTimeout(2*time.Millisecond, func() error {
-		secondTimerRan = true
-		return nil
-	})
-	if err := loop.runDueTimers(3 * time.Millisecond); !errors.Is(err, expectedError) {
-		t.Fatalf("got %v, want %v", err, expectedError)
-	}
-	if secondTimerRan {
-		t.Fatal("expected second timer to not run")
 	}
 }
 
@@ -369,23 +304,23 @@ func TestCancelTimerNoOpOnInvalidTimers(t *testing.T) {
 	t.Run("nil", func(t *testing.T) {
 		loop := newTestLoop(t)
 		loop.now = func() time.Duration { return 0 }
-		h := loop.AddTimeout(time.Millisecond, func() error { return nil })
+		h := loop.AddTimeout(time.Millisecond, func() {})
 		loop.CancelTimer(nil)
 		assertOnlyTimer(t, loop, h.t)
 	})
 	t.Run("no *timer inside", func(t *testing.T) {
 		loop := newTestLoop(t)
 		loop.now = func() time.Duration { return 0 }
-		h := loop.AddTimeout(time.Millisecond, func() error { return nil })
+		h := loop.AddTimeout(time.Millisecond, func() {})
 		loop.CancelTimer(&Timer{})
 		assertOnlyTimer(t, loop, h.t)
 	})
 	t.Run("other loop Timer", func(t *testing.T) {
 		loop := newTestLoop(t)
 		loop.now = func() time.Duration { return 0 }
-		h1 := loop.AddTimeout(time.Millisecond, func() error { return nil })
+		h1 := loop.AddTimeout(time.Millisecond, func() {})
 		loop2 := newTestLoop(t)
-		h2 := loop2.AddTimeout(time.Millisecond, func() error { return nil })
+		h2 := loop2.AddTimeout(time.Millisecond, func() {})
 		loop.CancelTimer(h2)
 		assertOnlyTimer(t, loop, h1.t)
 	})
@@ -402,7 +337,7 @@ func TestCancelTimerNoOpOnInvalidTimers(t *testing.T) {
 	t.Run("other loop Timer past heap end", func(t *testing.T) {
 		loop := newTestLoop(t)
 		loop.now = func() time.Duration { return 0 }
-		h := loop.AddTimeout(time.Millisecond, func() error { return nil })
+		h := loop.AddTimeout(time.Millisecond, func() {})
 		loop2 := newTestLoop(t)
 		loop2.now = func() time.Duration { return 0 }
 		loop2.CancelTimer(h)
@@ -426,18 +361,14 @@ func TestCancelTimerDoesNotChangeOtherLoopTimers(t *testing.T) {
 	loop2.now = func() time.Duration { return 0 }
 	runs := 0
 	var intervalA *Timer
-	loop1.AddTimeout(time.Millisecond, func() error {
+	loop1.AddTimeout(time.Millisecond, func() {
 		runs++
 		loop2.CancelTimer(intervalA)
-		return nil
 	})
-	intervalA = loop1.AddInterval(time.Millisecond, func() error {
+	intervalA = loop1.AddInterval(time.Millisecond, func() {
 		runs++
-		return nil
 	})
-	if err := loop1.runDueTimers(time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
+	loop1.runDueTimers(time.Millisecond)
 	if runs != 2 {
 		t.Fatalf("got %d runs, want 2", runs)
 	}
@@ -457,14 +388,11 @@ func TestCancelTimerBeforeItFires(t *testing.T) {
 		return 0
 	}
 	runs := 0
-	timer := l.AddTimeout(time.Millisecond, func() error {
+	timer := l.AddTimeout(time.Millisecond, func() {
 		runs++
-		return nil
 	})
 	l.CancelTimer(timer)
-	if err := l.runDueTimers(2 * time.Millisecond); err != nil {
-		t.Fatalf("got error %v, want nil", err)
-	}
+	l.runDueTimers(2 * time.Millisecond)
 	if runs != 0 {
 		t.Fatal("expected timer to not run")
 	}
@@ -482,21 +410,16 @@ func TestCancelTimerFromOwnCallback(t *testing.T) {
 	}
 	runs := 0
 	var h *Timer
-	h = l.AddInterval(time.Millisecond, func() error {
+	h = l.AddInterval(time.Millisecond, func() {
 		runs++
 		l.CancelTimer(h)
 		offset += time.Millisecond
-		return nil
 	})
-	if err := l.runDueTimers(1 * time.Millisecond); err != nil {
-		t.Fatalf("got error %v, want nil", err)
-	}
+	l.runDueTimers(1 * time.Millisecond)
 	if runs != 1 {
 		t.Fatalf("got %d runs, want 1", runs)
 	}
-	if err := l.runDueTimers(2 * time.Millisecond); err != nil {
-		t.Fatalf("got error %v, want nil", err)
-	}
+	l.runDueTimers(2 * time.Millisecond)
 	if runs != 1 {
 		t.Fatalf("got %d runs, want 1", runs)
 	}
@@ -511,17 +434,13 @@ func TestCancelTimerFromAnotherTimersCallback(t *testing.T) {
 		return offset
 	}
 	runs := 0
-	timer := l.AddTimeout(2*time.Millisecond, func() error {
+	timer := l.AddTimeout(2*time.Millisecond, func() {
 		runs++
-		return nil
 	})
-	l.AddTimeout(time.Millisecond, func() error {
+	l.AddTimeout(time.Millisecond, func() {
 		l.CancelTimer(timer)
-		return nil
 	})
-	if err := l.runDueTimers(3 * time.Millisecond); err != nil {
-		t.Fatalf("got error %v, want nil", err)
-	}
+	l.runDueTimers(3 * time.Millisecond)
 	if runs != 0 {
 		t.Fatalf("expected canceled timer to not run")
 	}
@@ -535,15 +454,12 @@ func TestCancelTimerTwice(t *testing.T) {
 		return offset
 	}
 	runs := 0
-	timer := l.AddTimeout(2*time.Millisecond, func() error {
+	timer := l.AddTimeout(2*time.Millisecond, func() {
 		runs++
-		return nil
 	})
 	l.CancelTimer(timer)
 	l.CancelTimer(timer)
-	if err := l.runDueTimers(3 * time.Millisecond); err != nil {
-		t.Fatalf("got error %v, want nil", err)
-	}
+	l.runDueTimers(3 * time.Millisecond)
 	if runs != 0 {
 		t.Fatalf("expected canceled timer to not run")
 	}
@@ -558,17 +474,13 @@ func TestCancelTimerAfterItFired(t *testing.T) {
 		return offset
 	}
 	runs := 0
-	h1 := l.AddTimeout(1*time.Millisecond, func() error {
+	h1 := l.AddTimeout(1*time.Millisecond, func() {
 		runs++
-		return nil
 	})
-	h2 := l.AddTimeout(2*time.Millisecond, func() error {
+	h2 := l.AddTimeout(2*time.Millisecond, func() {
 		runs++
-		return nil
 	})
-	if err := l.runDueTimers(1 * time.Millisecond); err != nil {
-		t.Fatalf("got error %v, want nil", err)
-	}
+	l.runDueTimers(1 * time.Millisecond)
 	if runs != 1 {
 		t.Fatalf("got %d runs, want 1", runs)
 	}
@@ -591,9 +503,9 @@ func TestCancelTimerCopyCancelsSameTimer(t *testing.T) {
 	}
 	aRan := false
 	bRan := false
-	a := l.AddTimeout(20*time.Millisecond, func() error { aRan = true; return nil })
+	a := l.AddTimeout(20*time.Millisecond, func() { aRan = true })
 	cp := *a
-	b := l.AddTimeout(10*time.Millisecond, func() error { bRan = true; return nil })
+	b := l.AddTimeout(10*time.Millisecond, func() { bRan = true })
 	l.CancelTimer(&cp)
 	l.CancelTimer(a)
 	if len(l.timers) != 1 {
@@ -602,9 +514,7 @@ func TestCancelTimerCopyCancelsSameTimer(t *testing.T) {
 	if l.timers[0] != b.t {
 		t.Fatalf("got timer ID %d in the heap, want %d (b)", l.timers[0].id, b.ID())
 	}
-	if err := l.runDueTimers(20 * time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
+	l.runDueTimers(20 * time.Millisecond)
 	if aRan {
 		t.Fatal("a ran")
 	}
@@ -627,16 +537,16 @@ func TestTimerID(t *testing.T) {
 	if nilTimer.ID() != 0 {
 		t.Fatalf("got ID %d, want 0", nilTimer.ID())
 	}
-	tm1 := l.AddTimeout(time.Millisecond, func() error { return nil })
+	tm1 := l.AddTimeout(time.Millisecond, func() {})
 	if tm1.ID() != 1 {
 		t.Fatalf("got ID %d, want 1", tm1.ID())
 	}
-	tm2 := l.AddTimeout(time.Millisecond, func() error { return nil })
+	tm2 := l.AddTimeout(time.Millisecond, func() {})
 	if tm2.ID() != 2 {
 		t.Fatalf("got ID %d, want 2", tm2.ID())
 	}
 	l2 := newTestLoop(t)
-	tm3 := l2.AddTimeout(time.Millisecond, func() error { return nil })
+	tm3 := l2.AddTimeout(time.Millisecond, func() {})
 	if tm3.ID() != 1 {
 		t.Fatalf("got ID %d, want 1", tm3.ID())
 	}
@@ -656,33 +566,26 @@ func TestLoopsRunConcurrently(t *testing.T) {
 		return 0
 	}
 	add := func(l *Loop, event int, timeout time.Duration, events *[]int) {
-		l.AddTimeout(timeout, func() error {
+		l.AddTimeout(timeout, func() {
 			*events = append(*events, event)
-			return nil
 		})
 	}
 	l1Events := make([]int, 0)
 	l2Events := make([]int, 0)
-	done := make(chan error, 1)
-	done2 := make(chan error, 1)
-	go func() {
+	var wg sync.WaitGroup
+	wg.Go(func() {
 		add(l1, 1, time.Millisecond, &l1Events)
 		add(l1, 2, time.Millisecond, &l1Events)
 		add(l1, 3, time.Millisecond, &l1Events)
-		done <- l1.runDueTimers(1 * time.Millisecond)
-	}()
-	go func() {
+		l1.runDueTimers(1 * time.Millisecond)
+	})
+	wg.Go(func() {
 		add(l2, 4, time.Millisecond, &l2Events)
 		add(l2, 5, time.Millisecond, &l2Events)
 		add(l2, 6, time.Millisecond, &l2Events)
-		done2 <- l2.runDueTimers(1 * time.Millisecond)
-	}()
-	if err := <-done; err != nil {
-		t.Fatalf("got error %v, want nil", err)
-	}
-	if err := <-done2; err != nil {
-		t.Fatalf("got error %v, want nil", err)
-	}
+		l2.runDueTimers(1 * time.Millisecond)
+	})
+	wg.Wait()
 	if !slices.Equal(l1Events, []int{1, 2, 3}) {
 		t.Fatalf("got l1Events %v, want [1 2 3]", l1Events)
 	}
@@ -714,7 +617,7 @@ func TestAddTimerPanicsOnNilCallback(t *testing.T) {
 			if len(l.timers) != 0 {
 				t.Fatalf("got %d timers, want 0", len(l.timers))
 			}
-			h := l.AddTimeout(time.Millisecond, func() error { return nil })
+			h := l.AddTimeout(time.Millisecond, func() {})
 			if h.ID() != 1 {
 				t.Fatalf("got ID %d, want 1", h.ID())
 			}
@@ -730,12 +633,12 @@ func TestAddTimerAfterClosePanics(t *testing.T) {
 		t.Fatal(err)
 	}
 	if r := recoverPanic(func() {
-		l.AddTimeout(time.Millisecond, func() error { return nil })
+		l.AddTimeout(time.Millisecond, func() {})
 	}); r != panicLoopClosed {
 		t.Fatalf("got panic %v, want %v", r, panicLoopClosed)
 	}
 	if r := recoverPanic(func() {
-		l.AddInterval(time.Millisecond, func() error { return nil })
+		l.AddInterval(time.Millisecond, func() {})
 	}); r != panicLoopClosed {
 		t.Fatalf("got panic %v, want %v", r, panicLoopClosed)
 	}
@@ -748,7 +651,7 @@ func TestAddTimerAfterClosePanics(t *testing.T) {
 // a timer that was added before Close must not fail either.
 func TestCancelTimerAfterCloseIsNoOp(t *testing.T) {
 	l := newTestLoop(t)
-	tmr := l.AddTimeout(time.Millisecond, func() error { return nil })
+	tmr := l.AddTimeout(time.Millisecond, func() {})
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}

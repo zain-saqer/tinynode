@@ -37,9 +37,8 @@ func TestHoldBlocksTheLoopThenUnhold(t *testing.T) {
 	p := l.Hold()
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		result <- p.Done(func() error {
+		result <- p.Done(func() {
 			runs++
-			return nil
 		})
 	}()
 	if err := runWithTimeout(t, l); err != nil {
@@ -62,19 +61,18 @@ func TestDoneTwiceDoesNotReleaseOtherHolds(t *testing.T) {
 	h2 := l.Hold()
 	firstH1DoneRuns := 0
 	secondH1DoneRuns := 0
-	if err := h1.Done(func() error { firstH1DoneRuns++; return nil }); err != nil {
+	if err := h1.Done(func() { firstH1DoneRuns++ }); err != nil {
 		t.Fatal(err)
 	}
-	if err := h1.Done(func() error { secondH1DoneRuns++; return nil }); !errors.Is(err, ErrAlreadyDone) {
+	if err := h1.Done(func() { secondH1DoneRuns++ }); !errors.Is(err, ErrAlreadyDone) {
 		t.Fatalf("second h1.Done() = %v, want %v", err, ErrAlreadyDone)
 	}
 	h2Runs := 0
 	done := make(chan error, 1)
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		done <- h2.Done(func() error {
+		done <- h2.Done(func() {
 			h2Runs++
-			return nil
 		})
 	}()
 	if err := runWithTimeout(t, l); err != nil {
@@ -99,9 +97,8 @@ func TestDoneTwiceDoesNotReleaseOtherHolds(t *testing.T) {
 func TestPostBeforeRunRunsCallback(t *testing.T) {
 	l := newTestLoop(t)
 	runs := 0
-	cb := func() error {
+	cb := func() {
 		runs++
-		return nil
 	}
 	if err := l.Post(cb); err != nil {
 		t.Fatal(err)
@@ -119,13 +116,13 @@ func TestPostBeforeRunRunsCallback(t *testing.T) {
 func TestPostRunsCallbacksInOrder(t *testing.T) {
 	l := newTestLoop(t)
 	var events []int
-	if err := l.Post(func() error { events = append(events, 1); return nil }); err != nil {
+	if err := l.Post(func() { events = append(events, 1) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Post(func() error { events = append(events, 2); return nil }); err != nil {
+	if err := l.Post(func() { events = append(events, 2) }); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Post(func() error { events = append(events, 3); return nil }); err != nil {
+	if err := l.Post(func() { events = append(events, 3) }); err != nil {
 		t.Fatal(err)
 	}
 	if err := runWithTimeout(t, l); err != nil {
@@ -142,15 +139,14 @@ func TestPostWakesBlockedRun(t *testing.T) {
 	l := newTestLoop(t)
 	l.now = func() time.Duration { return 0 }
 	timerRuns := 0
-	tmr := l.AddTimeout(5*time.Second, func() error { timerRuns++; return nil })
+	tmr := l.AddTimeout(5*time.Second, func() { timerRuns++ })
 	done := make(chan error, 1)
 	callbackRuns := 0
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		done <- l.Post(func() error {
+		done <- l.Post(func() {
 			callbackRuns++
 			l.CancelTimer(tmr)
-			return nil
 		})
 	}()
 	start := time.Now()
@@ -186,9 +182,8 @@ func TestConcurrentPostsAllRunOnce(t *testing.T) {
 		postErr := runConcurrently(n, func(i int) error {
 			time.Sleep(50 * time.Millisecond)
 			for j := range m {
-				cb := func() error {
+				cb := func() {
 					runs[i*m+j]++
-					return nil
 				}
 				if err := l.Post(cb); err != nil {
 					return err
@@ -198,7 +193,7 @@ func TestConcurrentPostsAllRunOnce(t *testing.T) {
 		})
 		// Release the hold even if a Post failed, so Run returns and the
 		// test reports the Post error instead of a timeout.
-		doneErr := p.Done(func() error { return nil })
+		doneErr := p.Done(func() {})
 		doneResult <- errors.Join(postErr, doneErr)
 	}()
 	t.Cleanup(func() {
@@ -224,22 +219,25 @@ func TestRepostingCallbackDoesNotStarveTimers(t *testing.T) {
 	offset := time.Duration(0)
 	l.now = func() time.Duration { return offset }
 	timeoutRuns := 0
-	l.AddTimeout(10*time.Millisecond, func() error {
+	l.AddTimeout(10*time.Millisecond, func() {
 		timeoutRuns++
-		return nil
 	})
 	cbRuns := 0
 	var cb Callback
-	cb = func() error {
+	cb = func() {
 		cbRuns++
 		offset += time.Millisecond
 		if cbRuns > 1000 {
-			return errors.New("starved")
+			t.Errorf("callback ran %d times without the 10 ms timer firing", cbRuns)
+			l.Stop()
+			return
 		}
 		if timeoutRuns == 0 {
-			return l.Post(cb)
+			if err := l.Post(cb); err != nil {
+				t.Error(err)
+				l.Stop()
+			}
 		}
-		return nil
 	}
 	if err := l.Post(cb); err != nil {
 		t.Fatal(err)
@@ -252,52 +250,6 @@ func TestRepostingCallbackDoesNotStarveTimers(t *testing.T) {
 	}
 }
 
-// An error from a posted callback stops Run and is returned unchanged
-// (errors.Is and the message match, with no "eventloop" prefix).
-func TestPostedCallbackErrorStopsRun(t *testing.T) {
-	l := newTestLoop(t)
-	sentinel := errors.New("sentinel error")
-	if err := l.Post(func() error { return sentinel }); err != nil {
-		t.Fatal(err)
-	}
-	secondCbRuns := 0
-	if err := l.Post(func() error { secondCbRuns++; return nil }); err != nil {
-		t.Fatal(err)
-	}
-	if err := runWithTimeout(t, l); err != sentinel {
-		t.Fatalf("Run() = %v, want %v", err, sentinel)
-	}
-	if secondCbRuns != 0 {
-		t.Fatalf("second callback ran %d times, want 0", secondCbRuns)
-	}
-
-	if err := runWithTimeout(t, l); err != sentinel {
-		t.Fatalf("Run() = %v, want %v", err, sentinel)
-	}
-}
-
-// The error from a callback passed to Pending.Done also stops Run unchanged,
-// and the hold is still released.
-func TestDoneCallbackErrorStopsRun(t *testing.T) {
-	l := newTestLoop(t)
-	sentinelErr := errors.New("sentinel error")
-	p := l.Hold()
-	result := make(chan error, 1)
-	go func() {
-		result <- p.Done(func() error { return sentinelErr })
-	}()
-	if err := runWithTimeout(t, l); err != sentinelErr {
-		t.Fatalf("Run() = %v, want %v", err, sentinelErr)
-	}
-	err := <-result
-	if err != nil {
-		t.Fatal(err)
-	}
-	if l.holds != 0 {
-		t.Fatalf("l.holds = %d, want 0", l.holds)
-	}
-}
-
 // Post after Close returns ErrClosed and the callback never runs.
 func TestPostAfterCloseReturnsErrClosed(t *testing.T) {
 	l := newTestLoop(t)
@@ -305,14 +257,61 @@ func TestPostAfterCloseReturnsErrClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs := 0
-	if err := l.Post(func() error {
+	if err := l.Post(func() {
 		runs++
-		return nil
 	}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Post() = %v, want %v", err, ErrClosed)
 	}
 	if runs != 0 {
 		t.Fatalf("callback ran %d times, want 0", runs)
+	}
+}
+
+// errInjectedWake is the error failFirstWakePoller returns from its first wake.
+var errInjectedWake = errors.New("injected wake error")
+
+// failFirstWakePoller wraps a poller. Its first wake returns errInjectedWake
+// without waking; later wakes go to the wrapped poller.
+type failFirstWakePoller struct {
+	poller
+	failed bool
+}
+
+func (p *failFirstWakePoller) wake() error {
+	if !p.failed {
+		p.failed = true
+		return errInjectedWake
+	}
+	return p.poller.wake()
+}
+
+// If Post fails in Done (here because wake fails), the hold is not released
+// and Done can be called again: the retry posts cb, Run returns, and holds is
+// back to 0. Without the reset of released, the retry would get
+// ErrAlreadyDone and the hold would keep Run alive forever.
+func TestDoneCanBeRetriedAfterPostFails(t *testing.T) {
+	l := newTestLoop(t)
+	l.poller = &failFirstWakePoller{poller: l.poller}
+	p := l.Hold()
+	firstRuns := 0
+	secondRuns := 0
+	if err := p.Done(func() { firstRuns++ }); !errors.Is(err, errInjectedWake) {
+		t.Fatalf("first Done() = %v, want %v", err, errInjectedWake)
+	}
+	if err := p.Done(func() { secondRuns++ }); err != nil {
+		t.Fatalf("second Done() = %v, want nil", err)
+	}
+	if err := runWithTimeout(t, l); err != nil {
+		t.Fatal(err)
+	}
+	if l.holds != 0 {
+		t.Errorf("l.holds = %d, want 0", l.holds)
+	}
+	if firstRuns != 0 {
+		t.Errorf("firstRuns = %d, want 0", firstRuns)
+	}
+	if secondRuns != 1 {
+		t.Errorf("secondRuns = %d, want 1", secondRuns)
 	}
 }
 
@@ -323,7 +322,7 @@ func TestDoneAfterCloseReturnsErrClosed(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Done(func() error { return nil }); !errors.Is(err, ErrClosed) {
+	if err := p.Done(func() {}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Done() = %v, want %v", err, ErrClosed)
 	}
 }
@@ -337,7 +336,7 @@ func TestCloseConcurrentWithPost(t *testing.T) {
 	go func() {
 		postResult <- runConcurrently(n, func(int) error {
 			for {
-				if err := l.Post(func() error { return nil }); err != nil {
+				if err := l.Post(func() {}); err != nil {
 					if !errors.Is(err, ErrClosed) {
 						return err
 					}
@@ -363,10 +362,10 @@ func TestPendingCopiesShareHold(t *testing.T) {
 	secondDoneRuns := 0
 	p := l.Hold()
 	cp := p
-	if err := cp.Done(func() error { firstDoneRuns++; return nil }); err != nil {
+	if err := cp.Done(func() { firstDoneRuns++ }); err != nil {
 		t.Error(err)
 	}
-	if err := p.Done(func() error { secondDoneRuns++; return nil }); !errors.Is(err, ErrAlreadyDone) {
+	if err := p.Done(func() { secondDoneRuns++ }); !errors.Is(err, ErrAlreadyDone) {
 		t.Errorf("p.Done() = %v, want %v", err, ErrAlreadyDone)
 	}
 	if err := runWithTimeout(t, l); err != nil {
@@ -413,7 +412,7 @@ func TestDonePanicsWithNilCallback(t *testing.T) {
 func TestDoneOnZeroPendingPanics(t *testing.T) {
 	var p Pending
 	r := recoverPanic(func() {
-		if err := p.Done(func() error { return nil }); err != nil {
+		if err := p.Done(func() {}); err != nil {
 			t.Error(err)
 		}
 	})
@@ -432,7 +431,7 @@ func TestPostDoesNotQueueWhenWakeFails(t *testing.T) {
 	if err := l.poller.close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Post(func() error { return nil }); !errors.Is(err, ErrClosed) {
+	if err := l.Post(func() {}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Post() = %v, want an error wrapping %v", err, ErrClosed)
 	}
 	if n := len(l.tasks); n != 0 {
@@ -445,7 +444,7 @@ func TestPostDoesNotQueueWhenWakeFails(t *testing.T) {
 func TestCloseDropsQueuedCallbacks(t *testing.T) {
 	l := newTestLoop(t)
 	runs := 0
-	if err := l.Post(func() error { runs++; return nil }); err != nil {
+	if err := l.Post(func() { runs++ }); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Close(); err != nil {
@@ -467,7 +466,7 @@ func TestDoneAfterCloseDoesNotHangRun(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Done(func() error { return nil }); !errors.Is(err, ErrClosed) {
+	if err := p.Done(func() {}); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Done() = %v, want an error wrapping %v", err, ErrClosed)
 	}
 	if err := runWithTimeout(t, l); !errors.Is(err, ErrClosed) {
@@ -480,8 +479,12 @@ func TestDoneAfterCloseDoesNotHangRun(t *testing.T) {
 func TestCallbackPostedDuringBatchRunsOnce(t *testing.T) {
 	l := newTestLoop(t)
 	runs := 0
-	cb := func() error {
-		return l.Post(func() error { runs++; return nil })
+	cb := func() {
+		if err := l.Post(func() { runs++ }); err != nil {
+			t.Error(err)
+			l.Stop()
+			return
+		}
 	}
 	if err := l.Post(cb); err != nil {
 		t.Fatal(err)
@@ -497,28 +500,22 @@ func TestCallbackPostedDuringBatchRunsOnce(t *testing.T) {
 // Once the two task slices have grown, running a batch must not allocate.
 func TestRunTasksDoesNotAllocate(t *testing.T) {
 	l := newTestLoop(t)
-	cb := func() error { return nil }
+	cb := func() {}
 	n := 100
 	for range n {
 		if err := l.Post(cb); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := l.runTasks(); err != nil {
-		t.Fatal(err)
-	}
-	if err := l.runTasks(); err != nil {
-		t.Fatal(err)
-	}
+	l.runTasks()
+	l.runTasks()
 	allocs := testing.AllocsPerRun(100, func() {
 		l.mu.Lock()
 		for range n {
 			l.tasks = append(l.tasks, cb)
 		}
 		l.mu.Unlock()
-		if err := l.runTasks(); err != nil {
-			t.Fatal(err)
-		}
+		l.runTasks()
 	})
 	if allocs != 0 {
 		t.Fatalf("got %v allocs, want 0", allocs)

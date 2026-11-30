@@ -1,8 +1,6 @@
 package eventloop
 
 import (
-	"errors"
-	"fmt"
 	"testing"
 	"time"
 
@@ -29,29 +27,44 @@ func TestUnsubscribeCloseReuseDoesNotRunNewCallbackForOldEvent(t *testing.T) {
 	fd2, _ := newSocketpair(t)
 	fillWriteBuffer(t, fd2)
 	var calls [2]int
-	ready := func(self, other Interest) func() error {
-		return func() error {
+	ready := func(self, other Interest) func() {
+		return func() {
 			calls[self]++
 			if calls[other] != 0 {
-				return fmt.Errorf("%v callback called %d times, want 0", other, calls[other])
+				t.Errorf("%v callback called %d times, want 0", other, calls[other])
+				l.Stop()
+				return
 			}
 			if err := l.Unsubscribe(fd, self); err != nil {
-				return err
+				t.Error(err)
+				l.Stop()
+				return
 			}
 			if err := l.Unsubscribe(fd, other); err != nil {
-				return err
+				t.Error(err)
+				l.Stop()
+				return
 			}
 			if err := unix.Dup2(fd2, fd); err != nil {
-				return err
+				t.Error(err)
+				l.Stop()
+				return
 			}
-			if err := l.Subscribe(fd, Readable, func() error {
-				return errors.New("replacement Readable fired")
+			if err := l.Subscribe(fd, Readable, func() {
+				t.Error("replacement Readable fired")
+				l.Stop()
 			}); err != nil {
-				return err
+				t.Error(err)
+				l.Stop()
+				return
 			}
-			return l.Subscribe(fd, Writable, func() error {
-				return errors.New("replacement Writable fired")
-			})
+			if err := l.Subscribe(fd, Writable, func() {
+				t.Error("replacement Writable fired")
+				l.Stop()
+			}); err != nil {
+				t.Error(err)
+				l.Stop()
+			}
 		}
 	}
 	if _, err := unix.Write(peer, []byte{0}); err != nil {
@@ -65,11 +78,16 @@ func TestUnsubscribeCloseReuseDoesNotRunNewCallbackForOldEvent(t *testing.T) {
 	}
 	// The timer ends Run once the batch is over: the replacement never becomes
 	// ready, so nothing else would.
-	l.AddTimeout(50*time.Millisecond, func() error {
+	l.AddTimeout(50*time.Millisecond, func() {
 		if err := l.Unsubscribe(fd, Readable); err != nil {
-			return err
+			t.Error(err)
+			l.Stop()
+			return
 		}
-		return l.Unsubscribe(fd, Writable)
+		if err := l.Unsubscribe(fd, Writable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	})
 	if err := runWithTimeout(t, l); err != nil {
 		t.Fatal(err)

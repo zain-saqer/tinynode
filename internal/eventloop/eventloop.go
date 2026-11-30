@@ -49,9 +49,17 @@ func (i Interest) String() string {
 // Callback is a function that the Loop runs on the goroutine running Run.
 // AddTimeout and AddInterval run one when a timer is due; Subscribe runs one
 // when a file descriptor is ready; Post and Pending.Done queue one to run in
-// the next iteration. If a Callback returns an error, Run stops and returns
-// that error unchanged.
-type Callback func() error
+// the next iteration.
+//
+// A Callback has no way to report an error to the Loop. The code that owns the
+// resource handles its errors itself, for example by passing them to an error
+// callback of its own, the way libuv passes a status to its callbacks and Node
+// emits an 'error' event.
+//
+// If a Callback panics, the panic propagates out of Run. The Loop is then left
+// in an inconsistent state (callbacks may be lost and Pendings never
+// released), so it must not be used again, even if the panic is recovered.
+type Callback func()
 
 // watcher holds the callbacks subscribed for one file descriptor. A nil field
 // means that interest is not subscribed. The Loop deletes a watcher once both
@@ -83,13 +91,13 @@ type Loop struct {
 	now         func() time.Duration
 	nextTimerID int64
 	nextSeq     int64
-	err         error
 	timerBatch  []*timer   // the batch runDueTimers is running
 	taskBatch   []Callback // the batch runTasks is running; swapped with tasks each call
 	poller      poller
 	holds       int  // number of Pendings whose Done callback has not run yet
 	running     bool // set while Run is running; guards against re-entry and Close from a Callback
 	watchers    map[int]*watcher
+	stop        bool // set by Stop; Run polls without blocking, returns after the iteration, and clears it
 
 	// mu guards tasks and closed, which Post reads and writes from other
 	// goroutines. Holding mu in both Post and Close also keeps poller.wake
@@ -117,6 +125,23 @@ func New() (*Loop, error) {
 	}
 	heap.Init(&loop.timers)
 	return loop, nil
+}
+
+// Stop makes Run return nil at the end of the current iteration, like libuv's
+// uv_stop. Run does not block to wait for events after Stop: if Stop is called
+// from a timer callback, Run still polls for fd events once without blocking
+// and runs their callbacks and the posted callbacks, then returns. Timers,
+// posted callbacks, Pendings and subscriptions that are left are kept, so a
+// later Run carries on where this one stopped.
+//
+// Each Stop ends one Run, as with uv_stop: if Stop is called while Run is not
+// running, the next Run returns right away.
+//
+// Stop must be called on the goroutine that owns the Loop: before Run or from
+// a Callback. To stop the Loop from another goroutine, Post a callback that
+// calls Stop.
+func (l *Loop) Stop() {
+	l.stop = true
 }
 
 // isAlive reports whether the loop still has work: a pending timer, a posted
@@ -189,9 +214,10 @@ func (l *Loop) isClosed() bool {
 // write, or the loop spins. Readiness is only a hint: a read or write in cb
 // can still fail with EAGAIN.
 //
-// cb is a Callback, so an error it returns stops Run. Return an error only for
-// a fatal failure. cb must handle expected I/O errors, such as ECONNRESET,
-// EPIPE and EAGAIN, itself.
+// cb cannot return an error, so it must handle every I/O error itself:
+// expected ones, such as ECONNRESET, EPIPE and EAGAIN, and unexpected ones,
+// which it should report to its owner and usually follow by unsubscribing fd,
+// or a level-triggered fd that stays ready makes the loop spin.
 //
 // If Subscribe returns an error, for example EBADF because fd is not open,
 // nothing is subscribed. Subscribe panics if the loop is closed.
@@ -271,9 +297,9 @@ func (l *Loop) Unsubscribe(fd int, interest Interest) error {
 // spin. libuv does the same in uv__io_poll. The error is ignored on purpose:
 // it is usually ENOENT (already removed), and if the remove fails again, the
 // next event retries it, which is better than failing Run over cleanup.
-func (l *Loop) handleReady(fd int, interest Interest) error {
+func (l *Loop) handleReady(fd int, interest Interest) {
 	if !interest.valid() {
-		return nil
+		return
 	}
 	var cb Callback
 	if w := l.watchers[fd]; w != nil {
@@ -282,38 +308,36 @@ func (l *Loop) handleReady(fd int, interest Interest) error {
 	if cb == nil {
 		// Nothing is subscribed: remove the leftover registration (see above).
 		_ = l.poller.remove(fd, interest)
-		return nil
+		return
 	}
-	return cb()
+	cb()
 }
 
 // Run runs the loop until no timers, posted callbacks, Pendings or
-// subscriptions are left. Each iteration runs the due timers, waits for fd
-// events, a wake from Post, or the next timer, and then runs the posted
-// callbacks.
+// subscriptions are left, or until Stop is called. Each iteration runs the due
+// timers, waits for fd events, a wake from Post, or the next timer, and then
+// runs the posted callbacks.
 //
-// If a Callback returns an error, Run stops and returns that error unchanged.
-// After Run returns an error, the Loop must not be used again. Run returns
-// ErrClosed if the Loop is closed. Run panics if it is called while Run is
-// running, for example from a Callback.
+// Run returns ErrClosed if the Loop is closed. If waiting for events fails,
+// Run returns that error; timers, posted callbacks and subscriptions are kept,
+// so Run can be called again to retry. Run panics if it is called while Run is
+// running, for example from a Callback. If a Callback panics, the panic
+// propagates out of Run and the Loop must not be used again (see Callback).
 func (l *Loop) Run() error {
 	if l.running {
 		panic(panicLoopRunning)
-	}
-	if l.err != nil {
-		return l.err
 	}
 	if l.isClosed() {
 		return ErrClosed
 	}
 	l.running = true
-	defer func() { l.running = false }()
+	defer func() { l.running = false; l.stop = false }()
 	for {
-		now := l.now()
-		if err := l.runDueTimers(now); err != nil {
-			l.err = err
-			return err
+		if l.stop {
+			return nil
 		}
+		now := l.now()
+		l.runDueTimers(now)
 
 		// Read the queue (tasks) once: the same answer decides both whether the loop
 		// is alive and whether wait may block. A callback posted after this
@@ -327,21 +351,15 @@ func (l *Loop) Run() error {
 		if len(l.timers) > 0 {
 			timeout = max(l.timers[0].runAt-l.now(), 0)
 		}
-		if hasTasks {
+		if hasTasks || l.stop {
 			timeout = 0
 		}
-
-		// Not wrapped: wait returns a Callback's error from handleReady, and
-		// Run must return that unchanged. kevent errors already carry
-		// "poller wait:".
+		// Not wrapped: wait only returns poller errors, and they already
+		// carry "poller wait:".
 		if err := l.poller.wait(timeout, l.handleReady); err != nil {
-			l.err = err
-			return l.err
-		}
-
-		if err := l.runTasks(); err != nil {
-			l.err = err
 			return err
 		}
+
+		l.runTasks()
 	}
 }

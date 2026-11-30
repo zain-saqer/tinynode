@@ -39,7 +39,7 @@ func newKqueuePoller() (*kqueuePoller, error) {
 		kq:     kq,
 		events: make([]unix.Kevent_t, 1024),
 	}
-	// add wakeup event for waking up the poller from other goroutines
+	// Register the wake event, which wake triggers from other goroutines.
 	ev := unix.Kevent_t{
 		Ident:  wakeIdent,
 		Filter: unix.EVFILT_USER,
@@ -47,7 +47,7 @@ func newKqueuePoller() (*kqueuePoller, error) {
 	}
 	_, err = unix.Kevent(p.kq, []unix.Kevent_t{ev}, nil, nil)
 	if err != nil {
-		unix.Close(p.kq)
+		_ = unix.Close(p.kq) // the kevent error is the one to report
 		return nil, fmt.Errorf("poller new: %w", os.NewSyscallError("kevent", err))
 	}
 	return p, nil
@@ -72,7 +72,7 @@ func kqueueFilter(interest Interest) int16 {
 	case Writable:
 		return unix.EVFILT_WRITE
 	}
-	panic(fmt.Sprintf("eventloop: unknown interest %d", interest))
+	panic(fmt.Sprintf("eventloop: unknown interest %v", interest))
 }
 
 func (p *kqueuePoller) add(fd int, interest Interest) error {
@@ -140,7 +140,7 @@ func (p *kqueuePoller) invalidate(fd int) {
 	}
 }
 
-func (p *kqueuePoller) wait(timeout time.Duration, ready func(fd int, interest Interest) error) error {
+func (p *kqueuePoller) wait(timeout time.Duration, ready readyFunc) error {
 	if ready == nil {
 		panic("eventloop: ready function is nil")
 	}
@@ -172,17 +172,12 @@ func (p *kqueuePoller) wait(timeout time.Duration, ready func(fd int, interest I
 			interest = Readable
 		case unix.EVFILT_WRITE:
 			interest = Writable
-		// wake has no fd to report; it only interrupts kevent
-		case unix.EVFILT_USER:
-			continue
-		case deadFilter:
-			continue
 		default:
+			// Skip the wake event (EVFILT_USER), which has no fd to report and
+			// only interrupts kevent, and events invalidate marked dead.
 			continue
 		}
-		if err := ready(int(event.Ident), interest); err != nil {
-			return err
-		}
+		ready(int(event.Ident), interest)
 	}
 	return nil
 }

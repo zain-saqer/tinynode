@@ -7,15 +7,16 @@ import (
 
 const maxTimeout = (1<<31 - 1) * time.Millisecond
 
+// timer is the state behind a Timer.
 type timer struct {
-	id       int64
-	loop     *Loop
-	schedule int64
-	index    int
-	timeout  time.Duration
-	runAt    time.Duration
-	repeat   bool
-	canceled bool
+	id       int64         // unique within loop; returned by Timer.ID
+	loop     *Loop         // the loop that created it; CancelTimer ignores other loops' timers
+	schedule int64         // insertion sequence; breaks ties between equal runAt
+	index    int           // position in loop.timers, or -1 when not in the heap
+	timeout  time.Duration // clamped delay, reused when an interval is rescheduled
+	runAt    time.Duration // when it is due, on the loop's clock (Loop.Now)
+	repeat   bool          // true for AddInterval
+	canceled bool          // set by CancelTimer and Close; a canceled timer never runs
 	callback Callback
 }
 
@@ -133,7 +134,7 @@ func (l *Loop) CancelTimer(h *Timer) {
 	}
 }
 
-func (l *Loop) runDueTimers(now time.Duration) error {
+func (l *Loop) runDueTimers(now time.Duration) {
 	l.timerBatch = l.timerBatch[:0]
 	defer func() { clear(l.timerBatch) }()
 	for len(l.timers) > 0 && l.timers[0].runAt <= now {
@@ -144,14 +145,9 @@ func (l *Loop) runDueTimers(now time.Duration) error {
 		if tm.canceled {
 			continue
 		}
-		if err := tm.callback(); err != nil {
-			// the event loop never runs again after returning an error.
-			// it is ok to lose the timers that didn't run.
-			return err
-		}
+		tm.callback()
 		if tm.repeat && !tm.canceled {
 			l.push(tm)
 		}
 	}
-	return nil
 }

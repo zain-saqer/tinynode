@@ -3,7 +3,6 @@ package eventloop
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -56,21 +55,25 @@ func TestSubscribeReadableRunsCallback(t *testing.T) {
 	r, w := newPipe(t)
 	calls := 0
 	testString := "test"
-	if err := l.Subscribe(r, Readable, func() error {
+	if err := l.Subscribe(r, Readable, func() {
 		calls++
 		buff := make([]byte, 10)
 		n, err := unix.Read(r, buff)
 		if err != nil {
-			return err
+			t.Error(err)
+			l.Stop()
+			return
 		}
 		readString := string(buff[:n])
 		if readString != testString {
-			return fmt.Errorf("read %q, want %q", readString, testString)
+			t.Errorf("read %q, want %q", readString, testString)
+			l.Stop()
+			return
 		}
 		if err := l.Unsubscribe(r, Readable); err != nil {
-			return err
+			t.Error(err)
+			l.Stop()
 		}
-		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -90,12 +93,12 @@ func TestSubscribeWritableRunsCallback(t *testing.T) {
 	l := newTestLoop(t)
 	_, w := newPipe(t)
 	calls := 0
-	if err := l.Subscribe(w, Writable, func() error {
+	if err := l.Subscribe(w, Writable, func() {
 		calls++
 		if err := l.Unsubscribe(w, Writable); err != nil {
-			return err
+			t.Error(err)
+			l.Stop()
 		}
-		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -115,27 +118,33 @@ func TestSubscribeWritableWaitsForRoom(t *testing.T) {
 	calls := 0
 	fillWriteBuffer(t, w)
 	readDone := false
-	l.AddTimeout(50*time.Millisecond, func() error {
+	l.AddTimeout(50*time.Millisecond, func() {
 		// the poller reports a pipe as writable only when enough space is free
 		// (kqueue: PIPE_BUF; Linux: a whole page), so free plenty
 		buff := make([]byte, 65536)
 		_, err := unix.Read(r, buff)
 		readDone = true
-		return err
+		if err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	})
-	guard := l.AddTimeout(500*time.Millisecond, func() error {
-		return errors.New("writable not reported after the reader made room")
+	guard := l.AddTimeout(500*time.Millisecond, func() {
+		t.Error("writable not reported after the reader made room")
+		l.Stop()
 	})
-	if err := l.Subscribe(w, Writable, func() error {
+	if err := l.Subscribe(w, Writable, func() {
 		calls++
 		l.CancelTimer(guard)
 		if !readDone {
-			return errors.New("writable subscription fired before read")
+			t.Error("writable subscription fired before read")
+			l.Stop()
+			return
 		}
 		if err := l.Unsubscribe(w, Writable); err != nil {
-			return err
+			t.Error(err)
+			l.Stop()
 		}
-		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -159,16 +168,19 @@ func TestSubscribeCallbackRunsAgainWhileReady(t *testing.T) {
 	// guard stops Run with a clear error if the callback does not run again.
 	// Without it, the subscription would keep Run alive and the test would
 	// only fail when runWithTimeout gives up.
-	guard := l.AddTimeout(500*time.Millisecond, func() error {
-		return fmt.Errorf("callback ran %d time(s), want it to run again while r stays readable", calls)
+	guard := l.AddTimeout(500*time.Millisecond, func() {
+		t.Errorf("callback ran %d time(s), want it to run again while r stays readable", calls)
+		l.Stop()
 	})
-	if err := l.Subscribe(r, Readable, func() error {
+	if err := l.Subscribe(r, Readable, func() {
 		calls++
 		if calls == 2 {
 			l.CancelTimer(guard)
-			return l.Unsubscribe(r, Readable)
+			if err := l.Unsubscribe(r, Readable); err != nil {
+				t.Error(err)
+				l.Stop()
+			}
 		}
-		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -198,19 +210,22 @@ func TestSubscribeAgainReplacesCallback(t *testing.T) {
 	}
 	oldCalls := 0
 	newCalls := 0
-	guard := l.AddTimeout(100*time.Millisecond, func() error {
-		return fmt.Errorf("old callback ran %d times, new one %d, want 0 and 1", oldCalls, newCalls)
+	guard := l.AddTimeout(100*time.Millisecond, func() {
+		t.Errorf("old callback ran %d times, new one %d, want 0 and 1", oldCalls, newCalls)
+		l.Stop()
 	})
-	if err := l.Subscribe(r, Readable, func() error {
+	if err := l.Subscribe(r, Readable, func() {
 		oldCalls++
-		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Subscribe(r, Readable, func() error {
+	if err := l.Subscribe(r, Readable, func() {
 		newCalls++
 		l.CancelTimer(guard)
-		return l.Unsubscribe(r, Readable)
+		if err := l.Unsubscribe(r, Readable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +236,7 @@ func TestSubscribeAgainReplacesCallback(t *testing.T) {
 		t.Errorf("oldCalls = %d, want 0", oldCalls)
 	}
 	if newCalls != 1 {
-		t.Errorf("oldCalls = %d, want 1", newCalls)
+		t.Errorf("newCalls = %d, want 1", newCalls)
 	}
 }
 
@@ -232,33 +247,48 @@ func TestSubscribeBothInterestsRunsBothCallbacks(t *testing.T) {
 	const msg = "test"
 	readCalls := 0
 	writeCalls := 0
-	guard := l.AddTimeout(100*time.Millisecond, func() error {
-		return fmt.Errorf("readCalls = %d, writeCalls = %d, want 1 and 1", readCalls, writeCalls)
+	guard := l.AddTimeout(100*time.Millisecond, func() {
+		t.Errorf("readCalls = %d, writeCalls = %d, want 1 and 1", readCalls, writeCalls)
+		l.Stop()
 	})
-	if err := l.Subscribe(fd, Writable, func() error {
+	if err := l.Subscribe(fd, Writable, func() {
 		writeCalls++
 		if _, err := unix.Write(peer, []byte(msg)); err != nil {
-			return err
+			t.Error(err)
+			l.Stop()
+			return
 		}
-		return l.Unsubscribe(fd, Writable)
+		if err := l.Unsubscribe(fd, Writable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Subscribe(fd, Readable, func() error {
+	if err := l.Subscribe(fd, Readable, func() {
 		readCalls++
 		if writeCalls != 1 {
-			return fmt.Errorf("writeCalls = %d, want 1", writeCalls)
+			t.Errorf("writeCalls = %d, want 1", writeCalls)
+			l.Stop()
+			return
 		}
 		buff := make([]byte, 100)
 		n, err := unix.Read(fd, buff)
 		if err != nil {
-			return err
+			t.Error(err)
+			l.Stop()
+			return
 		}
 		if got := string(buff[:n]); got != msg {
-			return fmt.Errorf("read %q, want %q", got, msg)
+			t.Errorf("read %q, want %q", got, msg)
+			l.Stop()
+			return
 		}
 		l.CancelTimer(guard)
-		return l.Unsubscribe(fd, Readable)
+		if err := l.Unsubscribe(fd, Readable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -273,22 +303,6 @@ func TestSubscribeBothInterestsRunsBothCallbacks(t *testing.T) {
 	}
 }
 
-// An error from the callback stops Run, and Run returns it unchanged
-// (errors.Is and ==).
-func TestSubscribeCallbackErrorStopsRun(t *testing.T) {
-	l := newTestLoop(t)
-	_, w := newPipe(t)
-	sentinelErr := errors.New("sentinel error")
-	if err := l.Subscribe(w, Writable, func() error {
-		return sentinelErr
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := runWithTimeout(t, l); err != sentinelErr {
-		t.Fatalf("runWithTimeout() = %v, want %v", err, sentinelErr)
-	}
-}
-
 // Liveness
 
 // Run does not return while a subscription exists and returns after the last
@@ -297,9 +311,12 @@ func TestSubscriptionKeepsRunAlive(t *testing.T) {
 	l := newTestLoop(t)
 	r, w := newPipe(t)
 	calls := 0
-	if err := l.Subscribe(r, Readable, func() error {
+	if err := l.Subscribe(r, Readable, func() {
 		calls++
-		return l.Unsubscribe(r, Readable)
+		if err := l.Unsubscribe(r, Readable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -330,18 +347,26 @@ func TestUnsubscribeOneInterestKeepsRunAlive(t *testing.T) {
 	fd, peer := newSocketpair(t)
 	readCalls := 0
 	writeCalls := 0
-	if err := l.Subscribe(fd, Readable, func() error {
+	if err := l.Subscribe(fd, Readable, func() {
 		readCalls++
 		if writeCalls != 1 {
-			return errors.New("write not called")
+			t.Errorf("Readable ran before Writable: writeCalls = %d, want 1", writeCalls)
+			l.Stop()
+			return
 		}
-		return l.Unsubscribe(fd, Readable)
+		if err := l.Unsubscribe(fd, Readable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Subscribe(fd, Writable, func() error {
+	if err := l.Subscribe(fd, Writable, func() {
 		writeCalls++
-		return l.Unsubscribe(fd, Writable)
+		if err := l.Unsubscribe(fd, Writable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -380,28 +405,39 @@ func TestUnsubscribeKeepsOtherInterest(t *testing.T) {
 	readCalls := 0
 	writeCalls := 0
 	fillWriteBuffer(t, fd)
-	guard := l.AddTimeout(100*time.Millisecond, func() error {
-		return fmt.Errorf("readCalls = %d, writeCalls = %d, want 1 and 1", readCalls, writeCalls)
+	guard := l.AddTimeout(100*time.Millisecond, func() {
+		t.Errorf("readCalls = %d, writeCalls = %d, want 1 and 1", readCalls, writeCalls)
+		l.Stop()
 	})
 	if _, err := unix.Write(peer, []byte{0}); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Subscribe(fd, Readable, func() error {
+	if err := l.Subscribe(fd, Readable, func() {
 		readCalls++
 		if err := drainBuffer(peer); err != nil {
-			return err
+			t.Error(err)
+			l.Stop()
+			return
 		}
-		return l.Unsubscribe(fd, Readable)
+		if err := l.Unsubscribe(fd, Readable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Subscribe(fd, Writable, func() error {
+	if err := l.Subscribe(fd, Writable, func() {
 		writeCalls++
 		if readCalls != 1 {
-			return fmt.Errorf("readCalls = %d, want 1", readCalls)
+			t.Errorf("Writable ran before Readable: readCalls = %d, want 1", readCalls)
+			l.Stop()
+			return
 		}
 		l.CancelTimer(guard)
-		return l.Unsubscribe(fd, Writable)
+		if err := l.Unsubscribe(fd, Writable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -421,19 +457,22 @@ func TestUnsubscribeFromOwnCallback(t *testing.T) {
 	l := newTestLoop(t)
 	_, w := newPipe(t)
 	calls := 0
-	if err := l.Subscribe(w, Writable, func() error {
+	if err := l.Subscribe(w, Writable, func() {
 		calls++
-		return l.Unsubscribe(w, Writable)
+		if err := l.Unsubscribe(w, Writable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// The timer keeps the loop alive for one more wait. w stays writable, so a
 	// subscription that is still there would run the callback again.
-	l.AddTimeout(20*time.Millisecond, func() error {
+	l.AddTimeout(20*time.Millisecond, func() {
 		if calls != 1 {
-			return fmt.Errorf("callback ran %d times, want 1", calls)
+			t.Errorf("callback ran %d times, want 1", calls)
+			l.Stop()
 		}
-		return nil
 	})
 	if err := runWithTimeout(t, l); err != nil {
 		t.Fatal(err)
@@ -453,16 +492,22 @@ func TestUnsubscribeInBatchSkipsPendingEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	guard := l.AddTimeout(100*time.Millisecond, func() error {
-		return errors.New("callback never ran")
+	guard := l.AddTimeout(100*time.Millisecond, func() {
+		t.Error("callback never ran: neither the Readable nor the Writable event came")
+		l.Stop()
 	})
-	ready := func() error {
+	ready := func() {
 		calls++
 		l.CancelTimer(guard)
 		if err := l.Unsubscribe(fd, Writable); err != nil {
-			return err
+			t.Error(err)
+			l.Stop()
+			return
 		}
-		return l.Unsubscribe(fd, Readable)
+		if err := l.Unsubscribe(fd, Readable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}
 	if err := l.Subscribe(fd, Writable, ready); err != nil {
 		t.Fatal(err)
@@ -488,9 +533,12 @@ func TestUnsubscribeNotSubscribedReturnsNil(t *testing.T) {
 		t.Fatalf("Unsubscribe() = %v, want nil", err)
 	}
 	calls := 0
-	if err := l.Subscribe(w, Writable, func() error {
+	if err := l.Subscribe(w, Writable, func() {
 		calls++
-		return l.Unsubscribe(w, Writable)
+		if err := l.Unsubscribe(w, Writable); err != nil {
+			t.Error(err)
+			l.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +559,7 @@ func TestUnsubscribeNotSubscribedReturnsNil(t *testing.T) {
 func TestUnsubscribeTwiceReturnsNil(t *testing.T) {
 	l := newTestLoop(t)
 	r, _ := newPipe(t)
-	if err := l.Subscribe(r, Readable, func() error { return nil }); err != nil {
+	if err := l.Subscribe(r, Readable, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Unsubscribe(r, Readable); err != nil {
@@ -532,8 +580,9 @@ func TestUnsubscribeAfterCloseFdRemovesSubscription(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The pipe is never readable, so any call is a bug.
-	if err := l.Subscribe(fd, Readable, func() error {
-		return errors.New("callback ran for a closed fd")
+	if err := l.Subscribe(fd, Readable, func() {
+		t.Error("callback ran for a closed fd")
+		l.Stop()
 	}); err != nil {
 		if err := unix.Close(fd); err != nil {
 			t.Error(err)
@@ -602,15 +651,16 @@ func TestHandleReadyRemovesRegistrationLeftByFailedUnsubscribe(t *testing.T) {
 		l := newTestLoop(t)
 		fp := newFailFirstRemovePoller(l.poller)
 		l.poller = fp
-		if err := l.Subscribe(fd, Writable, func() error {
-			return errors.New("callback ran after Unsubscribe")
+		if err := l.Subscribe(fd, Writable, func() {
+			t.Error("callback ran after Unsubscribe")
+			l.Stop()
 		}); err != nil {
 			t.Fatal(err)
 		}
 		if err := l.Unsubscribe(fd, Writable); !errors.Is(err, errInjected) {
 			t.Fatalf("Unsubscribe() = %v, want the injected error", err)
 		}
-		l.AddTimeout(50*time.Millisecond, func() error { return nil })
+		l.AddTimeout(50*time.Millisecond, func() {})
 		if err := runWithTimeout(t, l); err != nil {
 			t.Fatal(err)
 		}
@@ -623,8 +673,9 @@ func TestHandleReadyRemovesRegistrationLeftByFailedUnsubscribe(t *testing.T) {
 		l := newTestLoop(t)
 		fp := newFailFirstRemovePoller(l.poller)
 		l.poller = fp
-		if err := l.Subscribe(fd, Writable, func() error {
-			return errors.New("callback ran after Unsubscribe")
+		if err := l.Subscribe(fd, Writable, func() {
+			t.Error("callback ran after Unsubscribe")
+			l.Stop()
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -633,21 +684,24 @@ func TestHandleReadyRemovesRegistrationLeftByFailedUnsubscribe(t *testing.T) {
 		}
 		// The peer never writes, so Readable never fires. It only brings the
 		// watcher back, with the writable slot nil.
-		if err := l.Subscribe(fd, Readable, func() error {
-			return errors.New("Readable callback ran, but fd is never readable")
+		if err := l.Subscribe(fd, Readable, func() {
+			t.Error("Readable callback ran, but fd is never readable")
+			l.Stop()
 		}); err != nil {
 			t.Fatal(err)
 		}
-		l.AddTimeout(50*time.Millisecond, func() error {
+		l.AddTimeout(50*time.Millisecond, func() {
 			if fp.removeCalls != 2 {
-				return fmt.Errorf("removeCalls = %d, want 2", fp.removeCalls)
+				t.Errorf("removeCalls = %d, want 2", fp.removeCalls)
+				l.Stop()
+				return
 			}
 			// The first remove of Readable also fails, but Unsubscribe still
 			// drops the subscription, so Run can return.
 			if err := l.Unsubscribe(fd, Readable); !errors.Is(err, errInjected) {
-				return fmt.Errorf("Unsubscribe() = %v, want the injected error", err)
+				t.Errorf("Unsubscribe() = %v, want the injected error", err)
+				l.Stop()
 			}
-			return nil
 		})
 		if err := runWithTimeout(t, l); err != nil {
 			t.Fatal(err)
@@ -663,8 +717,9 @@ func TestSubscribeBadFdReturnsErrorAndSubscribesNothing(t *testing.T) {
 	l := newTestLoop(t)
 	// -1 is never open. A closed fd would not do: its number can be reused,
 	// even by the loop's own kqueue.
-	if err := l.Subscribe(-1, Readable, func() error {
-		return errors.New("callback ran after Subscribe failed")
+	if err := l.Subscribe(-1, Readable, func() {
+		t.Error("callback ran after Subscribe failed")
+		l.Stop()
 	}); !errors.Is(err, unix.EBADF) {
 		t.Fatalf("Subscribe() = %v, want an error wrapping EBADF", err)
 	}
@@ -681,7 +736,7 @@ func TestSubscribeUnknownInterestPanics(t *testing.T) {
 	fd, _ := newPipe(t)
 	unknownInterest := Interest(-1)
 	got := recoverPanic(func() {
-		if err := l.Subscribe(fd, unknownInterest, func() error { return nil }); err != nil {
+		if err := l.Subscribe(fd, unknownInterest, func() {}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -736,11 +791,11 @@ func TestSubscribePanicsWithNilCallback(t *testing.T) {
 func TestSubscribeAfterClosePanics(t *testing.T) {
 	l := newTestLoop(t)
 	if err := l.Close(); err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
 	r, _ := newPipe(t)
 	got := recoverPanic(func() {
-		if err := l.Subscribe(r, Writable, func() error { return nil }); err != nil {
+		if err := l.Subscribe(r, Writable, func() {}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -753,11 +808,11 @@ func TestSubscribeAfterClosePanics(t *testing.T) {
 func TestUnsubscribeAfterCloseReturnsNil(t *testing.T) {
 	l := newTestLoop(t)
 	r, _ := newPipe(t)
-	if err := l.Subscribe(r, Readable, func() error { return nil }); err != nil {
+	if err := l.Subscribe(r, Readable, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Close(); err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
 	if !l.isClosed() {
 		t.Fatal("loop is not closed")
@@ -770,31 +825,34 @@ func TestUnsubscribeAfterCloseReturnsNil(t *testing.T) {
 // Close drops all subscriptions but does not close the subscribed fds: the
 // caller owns them, and a new loop can subscribe them again.
 func TestCloseDropsSubscriptionsAndLeavesFdsOpen(t *testing.T) {
-	l := newTestLoop(t)
+	closed := newTestLoop(t)
 	_, w := newPipe(t)
-	if err := l.Subscribe(w, Writable, func() error { return nil }); err != nil {
+	if err := closed.Subscribe(w, Writable, func() {}); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Close(); err != nil {
-		t.Error(err)
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
 	}
-	if len(l.watchers) != 0 {
-		t.Errorf("l.watchers = %v, want empty", l.watchers)
+	if len(closed.watchers) != 0 {
+		t.Errorf("closed.watchers = %v, want empty", closed.watchers)
 	}
 	// Check w before anything else can open an fd: if Close had closed w, a new
 	// fd could reuse its number and hide the bug.
 	if _, err := unix.FcntlInt(uintptr(w), unix.F_GETFD, 0); err != nil {
 		t.Fatal(err)
 	}
-	l2 := newTestLoop(t)
+	fresh := newTestLoop(t)
 	calls := 0
-	if err := l2.Subscribe(w, Writable, func() error {
+	if err := fresh.Subscribe(w, Writable, func() {
 		calls++
-		return l2.Unsubscribe(w, Writable)
+		if err := fresh.Unsubscribe(w, Writable); err != nil {
+			t.Error(err)
+			fresh.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := runWithTimeout(t, l2); err != nil {
+	if err := runWithTimeout(t, fresh); err != nil {
 		t.Error(err)
 	}
 	if calls != 1 {

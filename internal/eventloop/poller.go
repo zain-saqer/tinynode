@@ -7,6 +7,9 @@ import (
 // blockForever is passed to poller.wait to block until an event or wake.
 const blockForever = time.Duration(-1)
 
+// readyFunc is called by wait for each fd that is ready for interest.
+type readyFunc func(fd int, interest Interest)
+
 // poller waits for readiness on file descriptors. A poller is not safe for
 // concurrent use, with one exception: wake may be called from any goroutine
 // while wait runs. The caller must make sure wake and close never run at the
@@ -15,7 +18,7 @@ const blockForever = time.Duration(-1)
 type poller interface {
 	// wait waits for events on file descriptors and calls ready for each one.
 	// A negative timeout blocks until an event or wake.
-	wait(timeout time.Duration, ready func(fd int, interest Interest) error) error
+	wait(timeout time.Duration, ready readyFunc) error
 	close() error
 	add(fd int, interest Interest) error
 	// remove unregisters fd for interest. It returns nil if fd is not

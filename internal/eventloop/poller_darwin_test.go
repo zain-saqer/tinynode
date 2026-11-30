@@ -50,9 +50,11 @@ func TestCloseTwiceDoesNotCloseReusedFd(t *testing.T) {
 	}
 }
 
-// wait resets its batch state (p.i and p.n) on every return: a normal
-// return, a failed kevent call and an error from ready. The cases that run a
-// batch use two events, so p.i and p.n would be non-zero without the reset.
+// wait resets its batch state (p.i and p.n) on every return: a normal return
+// and a failed kevent call. The normal case runs a batch of two events, so
+// without the reset wait would leave p.i = 1 and p.n = 2. A panic from ready
+// goes through the same reset, but it is not tested: the Loop must not be used
+// after a Callback panics (see Callback).
 func TestWaitResetsBatchStateOnReturn(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -94,34 +96,6 @@ func TestWaitResetsBatchStateOnReturn(t *testing.T) {
 				}
 				if err := p.wait(0, emptyReady); !errors.Is(err, unix.EBADF) {
 					t.Fatalf("p.wait() = %v, want %v", err, unix.EBADF)
-				}
-				return p
-			},
-		},
-		{
-			name: "error from ready",
-			setup: func(t *testing.T) *kqueuePoller {
-				p := newTestKqueuePoller(t)
-				r, w := newPipe(t)
-				if err := p.add(r, Readable); err != nil {
-					t.Fatal(err)
-				}
-				if err := p.add(w, Writable); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := unix.Write(w, []byte("test")); err != nil {
-					t.Fatal(err)
-				}
-				calls := 0
-				readyError := errors.New("error from ready")
-				if err := p.wait(0, func(fd int, interest Interest) error {
-					calls++
-					if calls == 2 {
-						return readyError
-					}
-					return nil
-				}); !errors.Is(err, readyError) {
-					t.Fatalf("p.wait() = %v, want %v", err, readyError)
 				}
 				return p
 			},

@@ -6,10 +6,11 @@ import (
 	"sync/atomic"
 )
 
-// ErrAlreadyDone is returned by Pending.Done when Done was already called.
+// ErrAlreadyDone is wrapped by the error Pending.Done returns when Done was
+// already called.
 var ErrAlreadyDone = errors.New("pending already done")
 
-var panicNilCallback = "eventloop: nil callback"
+const panicNilCallback = "eventloop: nil callback"
 
 // pending is the state shared by all copies of a Pending.
 type pending struct {
@@ -26,9 +27,16 @@ type Pending struct {
 }
 
 // Done posts cb to the Loop and releases the hold once cb has run. Done may be
-// called from any goroutine, but only once: later calls return ErrAlreadyDone
-// and do not post cb. If the Loop is closed, Done returns an error wrapping
-// ErrClosed.
+// called from any goroutine. Once a call has succeeded, later calls return an
+// error wrapping ErrAlreadyDone and do not post cb.
+//
+// If Done returns any other error, cb was not posted and the hold is still
+// held, so Done can be called again. If the Loop is closed, the error wraps
+// ErrClosed, and calling Done again fails the same way.
+//
+// Calls to Done on copies of the same Pending must not overlap: while one call
+// is posting cb, another gets ErrAlreadyDone, even if the first call then
+// fails and the hold is not released.
 func (p Pending) Done(cb Callback) error {
 	if p.p == nil {
 		panic("eventloop: Done on zero Pending")
@@ -39,13 +47,14 @@ func (p Pending) Done(cb Callback) error {
 	if !p.p.released.CompareAndSwap(false, true) {
 		return fmt.Errorf("eventloop pending done: %w", ErrAlreadyDone)
 	}
-	wrapper := func() error {
-		err := cb()
+	wrapper := func() {
 		p.p.l.holds--
-		return err
+		cb()
 	}
 	if err := p.p.l.Post(wrapper); err != nil {
-		return fmt.Errorf("eventloop pending done: %w", err)
+		p.p.released.Store(false)
+		// Not wrapped: Post's error already says what failed.
+		return err
 	}
 
 	return nil
@@ -102,18 +111,14 @@ func (l *Loop) Post(cb Callback) error {
 // runTasks runs the callbacks posted so far, in the order they were posted. It
 // swaps the queue out under the lock and runs the callbacks without it, so a
 // callback can call Post without deadlocking; callbacks posted meanwhile wait
-// for the next call. It stops at the first error, and the rest of the batch is
-// dropped.
-func (l *Loop) runTasks() error {
+// for the next call.
+func (l *Loop) runTasks() {
 	l.mu.Lock()
 	l.tasks, l.taskBatch = l.taskBatch, l.tasks
 	l.tasks = l.tasks[:0]
 	defer func() { clear(l.taskBatch) }()
 	l.mu.Unlock()
 	for _, task := range l.taskBatch {
-		if err := task(); err != nil {
-			return err
-		}
+		task()
 	}
-	return nil
 }

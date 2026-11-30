@@ -13,7 +13,8 @@ import (
 // backend (kqueue now, epoll later) must pass them. Tests that look inside one
 // backend go in that backend's _test file.
 
-var emptyReady = func(fd int, interest Interest) error { return nil }
+// emptyReady is a ready callback that does nothing.
+func emptyReady(int, Interest) {}
 
 // readyCall is one call to a ready callback.
 type readyCall struct {
@@ -22,10 +23,9 @@ type readyCall struct {
 }
 
 // recordReady returns a ready callback that appends every call to *got.
-func recordReady(got *[]readyCall) func(fd int, interest Interest) error {
-	return func(fd int, interest Interest) error {
+func recordReady(got *[]readyCall) readyFunc {
+	return func(fd int, interest Interest) {
 		*got = append(*got, readyCall{fd, interest})
-		return nil
 	}
 }
 
@@ -54,7 +54,7 @@ func newTestPoller(t *testing.T) poller {
 	return p
 }
 
-func waitWithTimeout(t *testing.T, p poller, waitTimeout time.Duration, ready func(fd int, interest Interest) error) error {
+func waitWithTimeout(t *testing.T, p poller, waitTimeout time.Duration, ready readyFunc) error {
 	t.Helper()
 	result := make(chan error, 1)
 	go func() {
@@ -129,6 +129,8 @@ func newSocketpair(t *testing.T) (fd1, fd2 int) {
 	return fds[0], fds[1]
 }
 
+// With nothing registered and no wake, wait returns nil once the timeout
+// passes.
 func TestWaitTimesOut(t *testing.T) {
 	p := newTestPoller(t)
 	err := waitWithTimeout(t, p, 10*time.Millisecond, emptyReady)
@@ -137,8 +139,9 @@ func TestWaitTimesOut(t *testing.T) {
 	}
 }
 
-// a trigger sent before wait must not be lost
-func TestEventTriggerKeepsPendingBeforeWaitCall(t *testing.T) {
+// A wake sent before wait is not lost: the next wait returns even with no
+// timeout.
+func TestWakeBeforeWaitIsNotLost(t *testing.T) {
 	p := newTestPoller(t)
 	if err := p.wake(); err != nil {
 		t.Fatal(err)
@@ -191,8 +194,8 @@ func TestWaitReportsReadableFd(t *testing.T) {
 	assertReadyCalls(t, got, readyCall{r, Readable})
 }
 
-// a read trigger goes away after reading the data from fd
-func TestReadTriggerDoesNotPersistAfterRead(t *testing.T) {
+// Once the data is read, wait no longer reports the fd as readable.
+func TestReadableNotReportedAfterRead(t *testing.T) {
 	p := newTestPoller(t)
 	r, w := newPipe(t)
 	if err := p.add(r, Readable); err != nil {
@@ -264,29 +267,6 @@ func TestAddInvalidFdReturnsError(t *testing.T) {
 	p := newTestPoller(t)
 	if err := p.add(-1, Readable); !errors.Is(err, unix.EBADF) {
 		t.Fatalf("add(-1) error = %v, want %v", err, unix.EBADF)
-	}
-}
-
-// An error from ready stops processing the batch and is returned by wait.
-func TestWaitReturnsReadyError(t *testing.T) {
-	testError := errors.New("test error")
-	p := newTestPoller(t)
-	newReadablePipe(t, p)
-	newReadablePipe(t, p)
-	calls := 0
-	ready := func(fd int, interest Interest) error {
-		calls++
-		return testError
-	}
-	err := waitWithTimeout(t, p, 50*time.Millisecond, ready)
-	if err == nil {
-		t.Fatal("wait did not return an error")
-	}
-	if !errors.Is(err, testError) {
-		t.Fatalf("wait returned %v, want %v", err, testError)
-	}
-	if calls != 1 {
-		t.Fatalf("ready was called %d times, want 1", calls)
 	}
 }
 
@@ -406,7 +386,7 @@ func TestInvalidateSkipsOnlyThatFd(t *testing.T) {
 	invalidatedFd := -1
 	calls := 0
 	var got []readyCall
-	ready := func(fd int, interest Interest) error {
+	ready := func(fd int, interest Interest) {
 		calls++
 		if !slices.Contains(rs, fd) {
 			t.Fatalf("fd = %d, want one of %v", fd, rs)
@@ -424,7 +404,6 @@ func TestInvalidateSkipsOnlyThatFd(t *testing.T) {
 				}
 			}
 		}
-		return nil
 	}
 	if err := p.wait(0, ready); err != nil {
 		t.Fatal(err)
@@ -462,16 +441,15 @@ func TestInvalidateSkipsBothInterestsOfFd(t *testing.T) {
 	}
 	if !slices.Equal(got, []readyCall{{fd1, Writable}, {fd1, Readable}}) &&
 		!slices.Equal(got, []readyCall{{fd1, Readable}, {fd1, Writable}}) {
-		t.Fatalf("want Readable and Writable for fd %d, in either order", fd1)
+		t.Fatalf("ready calls = %v, want Readable and Writable for fd %d, in either order", got, fd1)
 	}
 	calls := 0
-	ready := func(fd int, interest Interest) error {
+	ready := func(fd int, interest Interest) {
 		if fd != fd1 {
 			t.Fatalf("fd = %d, want %d", fd, fd1)
 		}
 		calls++
 		p.invalidate(fd1)
-		return nil
 	}
 	if err := p.wait(0, ready); err != nil {
 		t.Fatal(err)
