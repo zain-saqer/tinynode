@@ -2,7 +2,6 @@ package tcp
 
 import (
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -28,9 +27,9 @@ func newTestLoop(t *testing.T) *eventloop.Loop {
 	return loop
 }
 
-func newTestListener(t *testing.T, loop *eventloop.Loop, address string, onConn func(*Conn) error) *Listener {
+func newTestListener(t *testing.T, loop *eventloop.Loop, address string, onConn func(*Conn), onError func(error)) *Listener {
 	t.Helper()
-	l, err := Listen(loop, address, onConn)
+	l, err := Listen(loop, address, onConn, onError)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +69,24 @@ func dial(t *testing.T, address string) net.Conn {
 	return conn
 }
 
-func closeConn(conn *Conn) error { return conn.Close() }
+func closeConn(t *testing.T) func(conn *Conn) {
+	return func(conn *Conn) {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// failOnError returns an onError callback for tests that expect no errors. It
+// reports the error and stops the loop: an accept error that persists is
+// reported on every iteration, so without Stop the test would spin until
+// runWithTimeout gives up and hide the error under a timeout.
+func failOnError(t *testing.T, loop *eventloop.Loop) func(error) {
+	return func(err error) {
+		t.Errorf("onError called with %v", err)
+		loop.Stop()
+	}
+}
 
 func TestParseSocketAddressInet4(t *testing.T) {
 	tests := []struct {
@@ -130,7 +146,7 @@ func recoverPanic(f func()) (r any) {
 func TestListenPanicsWithNilOnConn(t *testing.T) {
 	loop := newTestLoop(t)
 	fn := func() {
-		listener, err := Listen(loop, "127.0.0.1:0", nil)
+		listener, err := Listen(loop, "127.0.0.1:0", nil, failOnError(t, loop))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -145,11 +161,56 @@ func TestListenPanicsWithNilOnConn(t *testing.T) {
 	}
 }
 
+// A nil onError is a programming mistake too, so Listen must panic right
+// away, like it does for a nil onConn.
+func TestListenPanicsWithNilOnError(t *testing.T) {
+	loop := newTestLoop(t)
+	fn := func() {
+		newTestListener(t, loop, "127.0.0.1:0", func(*Conn) {}, nil)
+	}
+	if r := recoverPanic(fn); r != panicNilOnErrorCallback {
+		t.Fatalf("panic = %v, want %v", r, panicNilOnErrorCallback)
+	}
+}
+
+// Every readable event ends with EAGAIN from accept. That only means the
+// queue is empty, so it must not reach onError.
+func TestListenerDoesNotReportEAGAIN(t *testing.T) {
+	loop := newTestLoop(t)
+	onConnRuns := 0
+	onConn := func(conn *Conn) {
+		onConnRuns++
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	l := newTestListener(t, loop, "127.0.0.1:0", onConn, failOnError(t, loop))
+	// Close the listener from a posted callback, not from onConn. Posted
+	// callbacks run after the fd callbacks of the same iteration, so the accept
+	// loop has already run to EAGAIN by then. Closing in onConn would make
+	// onReadable stop at its closed check before it reaches EAGAIN.
+	if err := loop.Post(func() {
+		if err := l.Close(); err != nil {
+			t.Error(err)
+			loop.Stop()
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dial(t, l.Addr().String())
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if onConnRuns != 1 {
+		t.Fatalf("onConn = %d, want 1", onConnRuns)
+	}
+}
+
 // When the port is 0, the kernel must assign a port and the Listener must
 // return it.
 func TestListenOnPortZeroReportsKernelPort(t *testing.T) {
 	loop := newTestLoop(t)
-	listener := newTestListener(t, loop, "127.0.0.1:0", closeConn)
+	listener := newTestListener(t, loop, "127.0.0.1:0", closeConn(t), failOnError(t, loop))
 	addr := listener.Addr()
 	if addr.Port() == 0 {
 		t.Errorf("Addr().Port() = 0, want the port the kernel picked")
@@ -162,8 +223,11 @@ func TestListenOnPortZeroReportsKernelPort(t *testing.T) {
 
 func TestListenInvalidAddressReturnsError(t *testing.T) {
 	loop := newTestLoop(t)
-	_, err := Listen(loop, "127.0.0.1:foo", closeConn)
+	l, err := Listen(loop, "127.0.0.1:foo", closeConn(t), failOnError(t, loop))
 	if err == nil {
+		if err := l.Close(); err != nil {
+			t.Error(err)
+		}
 		t.Fatal("expected error")
 	}
 	if !strings.HasPrefix(err.Error(), "listen tcp 127.0.0.1:foo:") {
@@ -171,10 +235,19 @@ func TestListenInvalidAddressReturnsError(t *testing.T) {
 	}
 }
 
+// Listening on the address of a running listener fails with EADDRINUSE.
 func TestListenAddressInUseReturnsEADDRINUSE(t *testing.T) {
-	// Listen on 127.0.0.1:0, then Listen again on the same Addr().
-	// errors.Is(err, unix.EADDRINUSE) must be true.
-	t.Skip("TODO")
+	loop := newTestLoop(t)
+	l := newTestListener(t, loop, "127.0.0.1:0", closeConn(t), failOnError(t, loop))
+	l2, err := Listen(loop, l.Addr().String(), closeConn(t), failOnError(t, loop))
+	if !errors.Is(err, unix.EADDRINUSE) {
+		t.Errorf("err = %v, want %v", err, unix.EADDRINUSE)
+	}
+	if err == nil {
+		if err := l2.Close(); err != nil {
+			t.Error(err)
+		}
+	}
 }
 
 // A connection dialed before Run is accepted and passed to onConn exactly
@@ -184,10 +257,13 @@ func TestListenerAcceptsConnection(t *testing.T) {
 	loop := newTestLoop(t)
 	accepted := 0
 	var l *Listener
-	l = newTestListener(t, loop, "127.0.0.1:0", func(conn *Conn) error {
+	onConn := func(conn *Conn) {
 		accepted++
-		return errors.Join(conn.Close(), l.Close())
-	})
+		if err := errors.Join(conn.Close(), l.Close()); err != nil {
+			t.Error(err)
+		}
+	}
+	l = newTestListener(t, loop, "127.0.0.1:0", onConn, failOnError(t, loop))
 	dial(t, l.Addr().String())
 	if err := runWithTimeout(t, loop); err != nil {
 		t.Fatal(err)
@@ -207,22 +283,24 @@ func TestListenerAcceptsAllQueuedConnections(t *testing.T) {
 	loop := newTestLoop(t)
 	accepted := 0
 	var l *Listener
-	l = newTestListener(t, loop, "127.0.0.1:0", func(conn *Conn) error {
+	onConn := func(conn *Conn) {
 		accepted++
 		err := conn.Close()
 		switch accepted {
 		case 1:
-			err = errors.Join(err, loop.Post(func() error {
+			err = errors.Join(err, loop.Post(func() {
 				if accepted != 3 {
-					return fmt.Errorf("accepted = %d, want 3", accepted)
+					t.Errorf("accepted = %d, want 3", accepted)
 				}
-				return nil
 			}))
 		case 3:
 			err = errors.Join(err, l.Close())
 		}
-		return err
-	})
+		if err != nil {
+			t.Error(err)
+		}
+	}
+	l = newTestListener(t, loop, "127.0.0.1:0", onConn, failOnError(t, loop))
 	dial(t, l.Addr().String())
 	dial(t, l.Addr().String())
 	dial(t, l.Addr().String())
@@ -237,9 +315,12 @@ func TestListenerAcceptsAllQueuedConnections(t *testing.T) {
 // so onReadable never runs: this covers Close on its own.
 func TestRunReturnsAfterListenerClose(t *testing.T) {
 	loop := newTestLoop(t)
-	l := newTestListener(t, loop, "127.0.0.1:0", closeConn)
-	if err := loop.Post(func() error {
-		return l.Close()
+	l := newTestListener(t, loop, "127.0.0.1:0", closeConn(t), failOnError(t, loop))
+	if err := loop.Post(func() {
+		if err := l.Close(); err != nil {
+			t.Error(err)
+			loop.Stop()
+		}
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +335,7 @@ func TestRunReturnsAfterListenerClose(t *testing.T) {
 // that number, then checks that the second Close left the file open.
 func TestListenerCloseTwiceDoesNotCloseReusedFd(t *testing.T) {
 	loop := newTestLoop(t)
-	l := newTestListener(t, loop, "127.0.0.1:0", closeConn)
+	l := newTestListener(t, loop, "127.0.0.1:0", closeConn(t), failOnError(t, loop))
 	fd := l.fd
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
@@ -277,30 +358,5 @@ func TestListenerCloseTwiceDoesNotCloseReusedFd(t *testing.T) {
 	}
 	if _, err := unix.FcntlInt(uintptr(newFd), unix.F_GETFD, 0); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// An error returned by onConn stops Run, and Run returns it so the caller can
-// match it with errors.Is.
-func TestOnConnErrorStopsRun(t *testing.T) {
-	loop := newTestLoop(t)
-	errSentinel := errors.New("sentinel error")
-	var serverConn *Conn
-	l := newTestListener(t, loop, "127.0.0.1:0", func(conn *Conn) error {
-		serverConn = conn
-		return errSentinel
-	})
-	t.Cleanup(func() {
-		// serverConn is nil if the test failed before onConn ran.
-		if serverConn == nil {
-			return
-		}
-		if err := serverConn.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	dial(t, l.Addr().String())
-	if err := runWithTimeout(t, loop); !errors.Is(err, errSentinel) {
-		t.Fatalf("Run() = %v, want %v", err, errSentinel)
 	}
 }

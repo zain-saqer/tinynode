@@ -17,14 +17,16 @@ import (
 var ErrClosed = errors.New("socket is closed")
 
 const panicNilOnConnCallback = "tcp: nil onConn callback"
+const panicNilOnErrorCallback = "tcp: nil onError callback"
 
 // A Listener accepts TCP connections on the event loop. Create one with
 // Listen.
 type Listener struct {
-	fd     int
-	loop   *eventloop.Loop
-	addr   netip.AddrPort // bound address, from getsockname
-	onConn func(*Conn) error
+	fd      int
+	loop    *eventloop.Loop
+	addr    netip.AddrPort // bound address, from getsockname
+	onConn  func(*Conn)
+	onError func(error)
 }
 
 func parseSocketAddressInet4(addrStr string) (*unix.SockaddrInet4, error) {
@@ -87,14 +89,23 @@ func sockaddrToAddrPort(sa unix.Sockaddr) (netip.AddrPort, error) {
 // port; Addr reports it.
 //
 // Listen calls onConn on the loop's goroutine for every accepted connection.
-// onConn owns the Conn and must close it. An error returned by onConn stops
-// loop.Run, so return one only for a fatal failure.
+// onConn owns the Conn and must close it.
+//
+// Listen calls onError on the loop's goroutine when accepting a connection or
+// setting it up fails. The error never stops loop.Run: the Listener keeps
+// listening, and the caller decides what to do, for example call Close from
+// onError to stop. An accept error that persists is reported again on every
+// loop iteration while the socket stays readable. onConn and onError may close
+// the Listener.
 //
 // The Listener keeps loop.Run running until it is closed. Listen panics if
-// onConn is nil.
-func Listen(loop *eventloop.Loop, address string, onConn func(conn *Conn) error) (listener *Listener, err error) {
+// onConn or onError is nil.
+func Listen(loop *eventloop.Loop, address string, onConn func(conn *Conn), onError func(error)) (listener *Listener, err error) {
 	if onConn == nil {
 		panic(panicNilOnConnCallback)
+	}
+	if onError == nil {
+		panic(panicNilOnErrorCallback)
 	}
 	// Every error leaves Listen with the same prefix, like the net package:
 	// "listen tcp 127.0.0.1:80: bind: address already in use". This defer runs
@@ -141,10 +152,11 @@ func Listen(loop *eventloop.Loop, address string, onConn func(conn *Conn) error)
 		return nil, err
 	}
 	listener = &Listener{
-		fd:     fd,
-		loop:   loop,
-		addr:   addr,
-		onConn: onConn,
+		fd:      fd,
+		loop:    loop,
+		addr:    addr,
+		onConn:  onConn,
+		onError: onError,
 	}
 
 	if err = loop.Subscribe(fd, eventloop.Readable, listener.onReadable); err != nil {
@@ -153,41 +165,36 @@ func Listen(loop *eventloop.Loop, address string, onConn func(conn *Conn) error)
 	return listener, nil
 }
 
-func (l *Listener) onReadable() error {
+func (l *Listener) onReadable() {
 	for {
+		// onConn and onError may have closed the listener. Stop before calling
+		// accept on a closed fd.
+		if l.fd == -1 {
+			return
+		}
 		connFd, remote, err := unix.Accept(l.fd)
 		if err != nil {
 			switch err {
 			case unix.EINTR, unix.ECONNABORTED:
 				continue
-			// TODO: handle EMFILE and ENFILE differently. Returning nil leaves
+			case unix.EAGAIN:
+				return
+			}
+			// TODO: handle EMFILE and ENFILE differently. Returning leaves
 			// the connection in the queue, so the fd stays readable and the
 			// loop spins until an fd is freed.
-			case unix.EAGAIN, unix.EMFILE, unix.ENFILE:
-				return nil
-			}
-			return fmt.Errorf("accept tcp %s: %w", l.Addr(), os.NewSyscallError("accept", err))
+			l.onError(fmt.Errorf("accept tcp %s: %w", l.Addr(), os.NewSyscallError("accept", err)))
+			return
 		}
 		conn, err := newConn(l.loop, connFd, remote)
 		if err != nil {
 			// Setting up this connection failed, and newConn has already
 			// closed connFd. The failure only affects this one client, so
-			// skip it and keep accepting instead of stopping Run.
-			//
-			// TODO: report err instead of dropping it, once there is an error
-			// path (onConn with an error, or an onError callback). libuv passes
-			// accept errors to the connection callback, and Node emits them as
-			// an 'error' event on the server.
+			// report it and keep accepting.
+			l.onError(fmt.Errorf("accept tcp %s: %w", l.Addr(), err))
 			continue
 		}
-		if err := l.onConn(conn); err != nil {
-			return err
-		}
-		// onConn may have closed the listener. Stop before calling
-		// accept on a closed fd.
-		if l.fd == -1 {
-			return nil
-		}
+		l.onConn(conn)
 	}
 }
 
