@@ -21,6 +21,9 @@ type Conn struct {
 
 // newConn sets up fd, a socket returned by accept with the peer address
 // remote, and wraps it in a Conn. If it fails, it closes fd.
+//
+// fd must already be close-on-exec: the caller sets it while holding
+// syscall.ForkLock, right after accept (see Listener.onReadable).
 func newConn(loop *eventloop.Loop, fd int, remote unix.Sockaddr) (c *Conn, err error) {
 	defer func() {
 		if err != nil {
@@ -32,7 +35,6 @@ func newConn(loop *eventloop.Loop, fd int, remote unix.Sockaddr) (c *Conn, err e
 	if err = unix.SetNonblock(fd, true); err != nil {
 		return nil, os.NewSyscallError("setnonblock", err)
 	}
-	unix.CloseOnExec(fd)
 	// The local address can differ from the listener's: a listener on 0.0.0.0
 	// accepts on every interface, and getsockname reports the one this
 	// connection arrived on.

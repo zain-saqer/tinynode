@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
+	"syscall"
 
 	"github.com/zain-saqer/tinynode/internal/eventloop"
 	"golang.org/x/sys/unix"
@@ -119,8 +120,13 @@ func Listen(loop *eventloop.Loop, address string, onConn func(conn *Conn), onErr
 	if err != nil {
 		return nil, err
 	}
+	// macOS cannot pass SOCK_CLOEXEC to socket: hold ForkLock so a fork in
+	// another goroutine cannot copy fd into a child before it is
+	// close-on-exec. On Linux, SOCK_CLOEXEC|SOCK_NONBLOCK makes this atomic.
+	syscall.ForkLock.RLock()
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
 	if err != nil {
+		syscall.ForkLock.RUnlock()
 		return nil, os.NewSyscallError("socket", err)
 	}
 	defer func() {
@@ -131,6 +137,7 @@ func Listen(loop *eventloop.Loop, address string, onConn func(conn *Conn), onErr
 		}
 	}()
 	unix.CloseOnExec(fd)
+	syscall.ForkLock.RUnlock()
 	if err = unix.SetNonblock(fd, true); err != nil {
 		return nil, os.NewSyscallError("setnonblock", err)
 	}
@@ -172,8 +179,14 @@ func (l *Listener) onReadable() {
 		if l.fd == -1 {
 			return
 		}
+		// macOS has no accept4: hold ForkLock so a fork in another goroutine
+		// cannot copy connFd into a child before it is close-on-exec. On
+		// Linux, accept4 with SOCK_CLOEXEC|SOCK_NONBLOCK sets both flags
+		// atomically, so neither the lock nor SetNonblock is needed.
+		syscall.ForkLock.RLock()
 		connFd, remote, err := unix.Accept(l.fd)
 		if err != nil {
+			syscall.ForkLock.RUnlock()
 			switch err {
 			case unix.EINTR, unix.ECONNABORTED:
 				continue
@@ -186,6 +199,8 @@ func (l *Listener) onReadable() {
 			l.onError(fmt.Errorf("accept tcp %s: %w", l.Addr(), os.NewSyscallError("accept", err)))
 			return
 		}
+		unix.CloseOnExec(connFd)
+		syscall.ForkLock.RUnlock()
 		conn, err := newConn(l.loop, connFd, remote)
 		if err != nil {
 			// Setting up this connection failed, and newConn has already
