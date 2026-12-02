@@ -5,6 +5,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/zain-saqer/tinynode/internal/testutil"
 )
 
 func newTestLoop(t *testing.T) *Loop {
@@ -21,19 +23,11 @@ func newTestLoop(t *testing.T) *Loop {
 	return loop
 }
 
+// runWithTimeout runs loop with testutil.RunWithTimeout. Stop must run on the
+// loop's goroutine, so the timeout posts it.
 func runWithTimeout(t *testing.T, loop *Loop) error {
 	t.Helper()
-	done := make(chan error, 1)
-	go func() {
-		done <- loop.Run()
-	}()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return")
-		return nil
-	}
+	return testutil.RunWithTimeout(t, loop.Run, func() error { return loop.Post(loop.Stop) })
 }
 
 // Timeouts run in deadline order, across loop iterations. The timers are added
@@ -163,7 +157,7 @@ func TestRunFromCallbackPanics(t *testing.T) {
 	offset += time.Millisecond
 	recovered := make(chan any, 1)
 	go func() {
-		recovered <- recoverPanic(func() {
+		recovered <- testutil.RecoverPanic(func() {
 			if err := l.Run(); err != nil {
 				t.Errorf("Run() = %v, want a panic", err)
 			}
@@ -260,7 +254,7 @@ func TestCallbackPanicPropagatesOutOfRun(t *testing.T) {
 			tt.setup(t, l)
 			recovered := make(chan any, 1)
 			go func() {
-				recovered <- recoverPanic(func() {
+				recovered <- testutil.RecoverPanic(func() {
 					if err := l.Run(); err != nil {
 						t.Errorf("Run = %v, want a panic", err)
 					}

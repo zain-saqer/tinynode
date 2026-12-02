@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zain-saqer/tinynode/internal/testutil"
 	"golang.org/x/sys/unix"
 )
 
@@ -735,7 +736,7 @@ func TestSubscribeUnknownInterestPanics(t *testing.T) {
 	l := newTestLoop(t)
 	fd, _ := newPipe(t)
 	unknownInterest := Interest(-1)
-	got := recoverPanic(func() {
+	got := testutil.RecoverPanic(func() {
 		if err := l.Subscribe(fd, unknownInterest, func() {}); err != nil {
 			t.Fatal(err)
 		}
@@ -757,7 +758,7 @@ func TestUnsubscribeUnknownInterestPanics(t *testing.T) {
 	l := newTestLoop(t)
 	fd, _ := newPipe(t)
 	unknownInterest := Interest(-1)
-	got := recoverPanic(func() {
+	got := testutil.RecoverPanic(func() {
 		if err := l.Unsubscribe(fd, unknownInterest); err != nil {
 			t.Fatal(err)
 		}
@@ -777,7 +778,7 @@ func TestUnsubscribeUnknownInterestPanics(t *testing.T) {
 func TestSubscribePanicsWithNilCallback(t *testing.T) {
 	l := newTestLoop(t)
 	fd, _ := newPipe(t)
-	got := recoverPanic(func() {
+	got := testutil.RecoverPanic(func() {
 		if err := l.Subscribe(fd, Writable, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -794,7 +795,7 @@ func TestSubscribeAfterClosePanics(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, _ := newPipe(t)
-	got := recoverPanic(func() {
+	got := testutil.RecoverPanic(func() {
 		if err := l.Subscribe(r, Writable, func() {}); err != nil {
 			t.Fatal(err)
 		}

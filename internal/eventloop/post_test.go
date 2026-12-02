@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/zain-saqer/tinynode/internal/testutil"
 )
 
 // runConcurrently calls f(i) for i in [0, n) on n goroutines, waits for all of
@@ -18,14 +20,6 @@ func runConcurrently(n int, f func(i int) error) error {
 	}
 	wg.Wait()
 	return errors.Join(errs...)
-}
-
-// recoverPanic calls f and returns the value it panicked with, or nil if it
-// returned normally.
-func recoverPanic(f func()) (r any) {
-	defer func() { r = recover() }()
-	f()
-	return nil
 }
 
 // With no timers and one hold, Run blocks. A worker goroutine posts via the
@@ -382,7 +376,7 @@ func TestPendingCopiesShareHold(t *testing.T) {
 // Calling Post with a nil callback panics.
 func TestPostPanicsWithNilCallback(t *testing.T) {
 	l := newTestLoop(t)
-	r := recoverPanic(func() {
+	r := testutil.RecoverPanic(func() {
 		if err := l.Post(nil); err != nil {
 			t.Error(err)
 		}
@@ -397,7 +391,7 @@ func TestPostPanicsWithNilCallback(t *testing.T) {
 func TestDonePanicsWithNilCallback(t *testing.T) {
 	l := newTestLoop(t)
 	p := l.Hold()
-	r := recoverPanic(func() {
+	r := testutil.RecoverPanic(func() {
 		if err := p.Done(nil); err != nil {
 			t.Error(err)
 		}
@@ -411,7 +405,7 @@ func TestDonePanicsWithNilCallback(t *testing.T) {
 // pointer dereference.
 func TestDoneOnZeroPendingPanics(t *testing.T) {
 	var p Pending
-	r := recoverPanic(func() {
+	r := testutil.RecoverPanic(func() {
 		if err := p.Done(func() {}); err != nil {
 			t.Error(err)
 		}

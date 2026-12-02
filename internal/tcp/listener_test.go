@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zain-saqer/tinynode/internal/eventloop"
+	"github.com/zain-saqer/tinynode/internal/testutil"
 	"golang.org/x/sys/unix"
 )
 
@@ -41,19 +42,11 @@ func newTestListener(t *testing.T, loop *eventloop.Loop, address string, onConn 
 	return l
 }
 
+// runWithTimeout runs loop with testutil.RunWithTimeout. Stop must run on the
+// loop's goroutine, so the timeout posts it.
 func runWithTimeout(t *testing.T, loop *eventloop.Loop) error {
 	t.Helper()
-	done := make(chan error, 1)
-	go func() {
-		done <- loop.Run()
-	}()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return")
-		return nil
-	}
+	return testutil.RunWithTimeout(t, loop.Run, func() error { return loop.Post(loop.Stop) })
 }
 
 func dial(t *testing.T, address string) net.Conn {
@@ -132,14 +125,6 @@ func TestParseSocketAddressInet4(t *testing.T) {
 	}
 }
 
-// recoverPanic calls f and returns the value it panicked with, or nil if it
-// returned normally.
-func recoverPanic(f func()) (r any) {
-	defer func() { r = recover() }()
-	f()
-	return nil
-}
-
 // A nil onConn is a programming mistake, so Listen must panic right away,
 // where the mistake was made, instead of at the first connection inside the
 // loop.
@@ -156,7 +141,7 @@ func TestListenPanicsWithNilOnConn(t *testing.T) {
 			}
 		})
 	}
-	if r := recoverPanic(fn); r != panicNilOnConnCallback {
+	if r := testutil.RecoverPanic(fn); r != panicNilOnConnCallback {
 		t.Fatalf("panic = %v, want %v", r, panicNilOnConnCallback)
 	}
 }
@@ -168,7 +153,7 @@ func TestListenPanicsWithNilOnError(t *testing.T) {
 	fn := func() {
 		newTestListener(t, loop, "127.0.0.1:0", func(*Conn) {}, nil)
 	}
-	if r := recoverPanic(fn); r != panicNilOnErrorCallback {
+	if r := testutil.RecoverPanic(fn); r != panicNilOnErrorCallback {
 		t.Fatalf("panic = %v, want %v", r, panicNilOnErrorCallback)
 	}
 }

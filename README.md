@@ -29,6 +29,7 @@ internal/
   eventloop/        the event loop (the libuv part): timers, clock, polling
   tcp/              (in progress) non-blocking TCP on top of the loop
   bindings/         (planned) the JavaScript API, built with V8 function templates
+  testutil/         helpers shared by tests; imports no tinynode package
 ```
 
 Dependencies should go one way: `main → bindings → tcp → eventloop`.

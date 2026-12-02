@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/zain-saqer/tinynode/internal/testutil"
 )
 
 // Clamping
@@ -611,7 +613,7 @@ func TestAddTimerPanicsOnNilCallback(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			l := newTestLoop(t)
 			l.now = func() time.Duration { return 0 }
-			if r := recoverPanic(func() { tt.add(l) }); r != panicNilCallback {
+			if r := testutil.RecoverPanic(func() { tt.add(l) }); r != panicNilCallback {
 				t.Fatalf("got panic %v, want %v", r, panicNilCallback)
 			}
 			if len(l.timers) != 0 {
@@ -632,12 +634,12 @@ func TestAddTimerAfterClosePanics(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if r := recoverPanic(func() {
+	if r := testutil.RecoverPanic(func() {
 		l.AddTimeout(time.Millisecond, func() {})
 	}); r != panicLoopClosed {
 		t.Fatalf("got panic %v, want %v", r, panicLoopClosed)
 	}
-	if r := recoverPanic(func() {
+	if r := testutil.RecoverPanic(func() {
 		l.AddInterval(time.Millisecond, func() {})
 	}); r != panicLoopClosed {
 		t.Fatalf("got panic %v, want %v", r, panicLoopClosed)
@@ -655,7 +657,7 @@ func TestCancelTimerAfterCloseIsNoOp(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if r := recoverPanic(func() {
+	if r := testutil.RecoverPanic(func() {
 		l.CancelTimer(tmr)
 	}); r != nil {
 		t.Fatalf("got panic %v, want nil", r)
