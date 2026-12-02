@@ -8,8 +8,6 @@ The plan: V8 (via [v8go](https://github.com/rogchap/v8go)) runs the JavaScript, 
 
 I'm building this to learn how the Node.js event loop works and to get better at Go.
 
-This is a second attempt. In the first version an AI assistant wrote most of the code, so I learned less than I wanted. This time I write the code myself and use AI only to explain concepts and review my work.
-
 ## Status
 
 Work in progress. Planned milestones:
