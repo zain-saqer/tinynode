@@ -55,7 +55,7 @@ func dial(t *testing.T, address string) net.Conn {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := conn.Close(); err != nil {
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			t.Error(err)
 		}
 	})
@@ -76,8 +76,8 @@ func closeConn(t *testing.T) func(conn *Conn) {
 // runWithTimeout gives up and hide the error under a timeout.
 func failOnError(t *testing.T, loop *eventloop.Loop) func(error) {
 	return func(err error) {
-		t.Errorf("onError called with %v", err)
-		loop.Stop()
+		t.Helper()
+		fail(t, loop, "onError called with %v", err)
 	}
 }
 

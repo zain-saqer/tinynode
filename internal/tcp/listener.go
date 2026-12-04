@@ -28,6 +28,7 @@ type Listener struct {
 	addr    netip.AddrPort // bound address, from getsockname
 	onConn  func(*Conn)
 	onError func(error)
+	readBuf []byte // shared by every accepted Conn, see Conn.readBuf
 }
 
 func parseSocketAddressInet4(addrStr string) (*unix.SockaddrInet4, error) {
@@ -164,6 +165,7 @@ func Listen(loop *eventloop.Loop, address string, onConn func(conn *Conn), onErr
 		addr:    addr,
 		onConn:  onConn,
 		onError: onError,
+		readBuf: make([]byte, readBufSize),
 	}
 
 	if err = loop.Subscribe(fd, eventloop.Readable, listener.onReadable); err != nil {
@@ -201,7 +203,7 @@ func (l *Listener) onReadable() {
 		}
 		unix.CloseOnExec(connFd)
 		syscall.ForkLock.RUnlock()
-		conn, err := newConn(l.loop, connFd, remote)
+		conn, err := newConn(l.loop, connFd, remote, l.readBuf)
 		if err != nil {
 			// Setting up this connection failed, and newConn has already
 			// closed connFd. The failure only affects this one client, so
