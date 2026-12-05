@@ -80,7 +80,8 @@ func (l *Loop) Hold() Pending {
 // Post queues cb to run on the goroutine running Run, and wakes Run if it is
 // blocked waiting. Post may be called from any goroutine, including from a
 // Callback; a callback posted while callbacks are running runs in the next
-// iteration. Post returns ErrClosed if the Loop is closed.
+// iteration. Post returns ErrClosed if the Loop is closed. Code that already
+// runs on the loop's goroutine can use Queue instead, which cannot fail.
 //
 // A queued callback keeps the Loop alive, but nothing keeps it alive while
 // another goroutine is still working on something it will Post later: Run may
@@ -108,10 +109,10 @@ func (l *Loop) Post(cb Callback) error {
 	return nil
 }
 
-// runTasks runs the callbacks posted so far, in the order they were posted. It
-// swaps the queue out under the lock and runs the callbacks without it, so a
-// callback can call Post without deadlocking; callbacks posted meanwhile wait
-// for the next call.
+// runTasks runs the callbacks queued by Post and Queue so far, in the order
+// they were added. It swaps the queue out under the lock and runs the
+// callbacks without it, so a callback can call Post or Queue without
+// deadlocking; callbacks added meanwhile wait for the next call.
 func (l *Loop) runTasks() {
 	l.mu.Lock()
 	l.tasks, l.taskBatch = l.taskBatch, l.tasks

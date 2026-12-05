@@ -48,8 +48,8 @@ func (i Interest) String() string {
 
 // Callback is a function that the Loop runs on the goroutine running Run.
 // AddTimeout and AddInterval run one when a timer is due; Subscribe runs one
-// when a file descriptor is ready; Post and Pending.Done queue one to run in
-// the next iteration.
+// when a file descriptor is ready; Post, Queue and Pending.Done queue one to
+// run after the fd events of the current or next iteration.
 //
 // A Callback has no way to report an error to the Loop. The code that owns the
 // resource handles its errors itself, for example by passing them to an error
@@ -84,7 +84,8 @@ func (w *watcher) slot(interest Interest) *Callback {
 }
 
 // Loop represents an event loop. A Loop is not safe for concurrent use, except
-// for Post and Pending.Done, which may be called from any goroutine.
+// for Post and Pending.Done, which may be called from any goroutine. Queue is
+// the variant of Post for the goroutine that owns the Loop.
 type Loop struct {
 	// These fields are only used on the goroutine running Run.
 	timers      timerHeap
@@ -100,10 +101,11 @@ type Loop struct {
 	stop        bool // set by Stop; Run polls without blocking, returns after the iteration, and clears it
 
 	// mu guards tasks and closed, which Post reads and writes from other
-	// goroutines. Holding mu in both Post and Close also keeps poller.wake
+	// goroutines, so every access needs it, including Queue's on the loop's
+	// goroutine. Holding mu in both Post and Close also keeps poller.wake
 	// from running during or after poller.close.
 	mu     sync.Mutex
-	tasks  []Callback // callbacks posted since the last runTasks
+	tasks  []Callback // callbacks added by Post or Queue since the last runTasks
 	closed bool
 }
 
@@ -130,8 +132,8 @@ func New() (*Loop, error) {
 // Stop makes Run return nil at the end of the current iteration, like libuv's
 // uv_stop. Run does not block to wait for events after Stop: if Stop is called
 // from a timer callback, Run still polls for fd events once without blocking
-// and runs their callbacks and the posted callbacks, then returns. Timers,
-// posted callbacks, Pendings and subscriptions that are left are kept, so a
+// and runs their callbacks and the queued callbacks, then returns. Timers,
+// queued callbacks, Pendings and subscriptions that are left are kept, so a
 // later Run carries on where this one stopped.
 //
 // Each Stop ends one Run, as with uv_stop: if Stop is called while Run is not
@@ -144,8 +146,8 @@ func (l *Loop) Stop() {
 	l.stop = true
 }
 
-// isAlive reports whether the loop still has work: a pending timer, a posted
-// callback, a Pending whose Done callback has not run yet, or an fd
+// isAlive reports whether the loop still has work: a pending timer, a
+// callback queued by Post or Queue, a Pending whose Done callback has not run yet, or an fd
 // subscription.
 func (l *Loop) isAlive() bool {
 	return l.aliveWith(l.hasTasks())
@@ -157,18 +159,19 @@ func (l *Loop) aliveWith(hasTasks bool) bool {
 	return len(l.timers) > 0 || hasTasks || l.holds > 0 || len(l.watchers) > 0
 }
 
-// hasTasks reports whether posted callbacks are waiting to run.
+// hasTasks reports whether callbacks queued by Post or Queue are waiting to
+// run.
 func (l *Loop) hasTasks() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return len(l.tasks) > 0
 }
 
-// Close releases the loop's resources. Callbacks that were posted but have not
-// run yet, timers that have not fired and subscriptions are dropped. The
-// subscribed file descriptors are not closed, because the caller owns them.
+// Close releases the loop's resources. Callbacks queued by Post or Queue that
+// have not run yet, timers that have not fired and subscriptions are dropped.
+// The subscribed file descriptors are not closed, because the caller owns them.
 // After Close, Run, Post and Pending.Done return ErrClosed, AddTimeout,
-// AddInterval and Hold panic, CancelTimer does nothing, and Unsubscribe
+// AddInterval, Hold and Queue panic, CancelTimer does nothing, and Unsubscribe
 // returns nil. If Run is running (for example, Close is called from a
 // Callback), Close returns ErrRunning and does nothing, like libuv's
 // uv_loop_close returning UV_EBUSY. Calling Close more than once returns nil.
@@ -313,13 +316,14 @@ func (l *Loop) handleReady(fd int, interest Interest) {
 	cb()
 }
 
-// Run runs the loop until no timers, posted callbacks, Pendings or
+// Run runs the loop until no timers, queued callbacks, Pendings or
 // subscriptions are left, or until Stop is called. Each iteration runs the due
 // timers, waits for fd events, a wake from Post, or the next timer, and then
-// runs the posted callbacks.
+// runs the callbacks queued by Post and Queue. It does not wait if callbacks
+// are already queued.
 //
 // Run returns ErrClosed if the Loop is closed. If waiting for events fails,
-// Run returns that error; timers, posted callbacks and subscriptions are kept,
+// Run returns that error; timers, queued callbacks and subscriptions are kept,
 // so Run can be called again to retry. Run panics if it is called while Run is
 // running, for example from a Callback. If a Callback panics, the panic
 // propagates out of Run and the Loop must not be used again (see Callback).
@@ -341,7 +345,10 @@ func (l *Loop) Run() error {
 
 		// Read the queue (tasks) once: the same answer decides both whether the loop
 		// is alive and whether wait may block. A callback posted after this
-		// read is not lost, because Post wakes the poller.
+		// read is not lost, because Post wakes the poller. Queue does not
+		// wake it and needs not: only this goroutine calls Queue, so a
+		// callback queued before this point is seen here, and one queued
+		// during wait, from an fd callback, runs in runTasks below.
 		hasTasks := l.hasTasks()
 		if !l.aliveWith(hasTasks) {
 			return nil
@@ -362,4 +369,30 @@ func (l *Loop) Run() error {
 
 		l.runTasks()
 	}
+}
+
+// Queue queues cb to run on the goroutine running Run, like Post, but it must
+// be called on that goroutine: before Run or from a Callback. Run runs queued
+// callbacks after the fd events of each iteration, in the order Post and Queue
+// added them. A callback queued while queued callbacks are running waits for
+// the next iteration, so a callback that queues itself does not starve timers
+// and fd events. A queued callback keeps the Loop alive until it has run.
+//
+// Queue does not wake the poller, because Run checks the queue before it
+// waits, so unlike Post it cannot fail. Use it to defer work from a Callback
+// to later in the loop, for example to run a completion callback after the
+// code that started the operation has returned, as libuv does with its
+// pending queue. From other goroutines, use Post.
+//
+// Queue panics if cb is nil or the Loop is closed.
+func (l *Loop) Queue(cb Callback) {
+	if cb == nil {
+		panic(panicNilCallback)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		panic(panicLoopClosed)
+	}
+	l.tasks = append(l.tasks, cb)
 }
