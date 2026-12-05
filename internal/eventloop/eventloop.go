@@ -198,9 +198,10 @@ func (l *Loop) Close() error {
 	return nil
 }
 
-// isClosed returns whether the loop has been closed. It is safe for concurrent
-// use.
-func (l *Loop) isClosed() bool {
+// IsClosed reports whether the loop has been closed. The result is reliable
+// only on the goroutine that owns the Loop. On other goroutines it may be out
+// of date by the time it is used; check Post's error instead.
+func (l *Loop) IsClosed() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.closed
@@ -231,7 +232,7 @@ func (l *Loop) Subscribe(fd int, interest Interest, cb Callback) error {
 	if cb == nil {
 		panic(panicNilCallback)
 	}
-	if l.isClosed() {
+	if l.IsClosed() {
 		panic(panicLoopClosed)
 	}
 	if err := l.poller.add(fd, interest); err != nil {
@@ -269,7 +270,7 @@ func (l *Loop) Unsubscribe(fd int, interest Interest) error {
 	if !interest.valid() {
 		panic(fmt.Sprintf("eventloop: Unsubscribe: unknown interest %v", interest))
 	}
-	if l.isClosed() {
+	if l.IsClosed() {
 		return nil
 	}
 	w := l.watchers[fd]
@@ -331,7 +332,7 @@ func (l *Loop) Run() error {
 	if l.running {
 		panic(panicLoopRunning)
 	}
-	if l.isClosed() {
+	if l.IsClosed() {
 		return ErrClosed
 	}
 	l.running = true

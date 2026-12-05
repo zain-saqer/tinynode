@@ -88,7 +88,7 @@ func (l *Loop) addTimer(timeout time.Duration, repeat bool, callback Callback) *
 	if callback == nil {
 		panic(panicNilCallback)
 	}
-	if l.isClosed() {
+	if l.IsClosed() {
 		panic(panicLoopClosed)
 	}
 	timeout = max(timeout, time.Millisecond)
@@ -118,7 +118,7 @@ func (l *Loop) push(tm *timer) {
 // It is safe to call CancelTimer from inside a Callback. A nil timer or one
 // from another loop is ignored. After Close, CancelTimer does nothing.
 func (l *Loop) CancelTimer(h *Timer) {
-	if l.isClosed() {
+	if l.IsClosed() {
 		return
 	}
 	if h == nil || h.t == nil {

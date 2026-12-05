@@ -66,7 +66,7 @@ func (p Pending) Done(cb Callback) error {
 // called on the goroutine that owns the Loop: before Run, or from a Callback.
 // Hold panics if the Loop is closed.
 func (l *Loop) Hold() Pending {
-	if l.isClosed() {
+	if l.IsClosed() {
 		panic(panicLoopClosed)
 	}
 	l.holds++

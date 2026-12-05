@@ -815,7 +815,7 @@ func TestUnsubscribeAfterCloseReturnsNil(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if !l.isClosed() {
+	if !l.IsClosed() {
 		t.Fatal("loop is not closed")
 	}
 	if err := l.Unsubscribe(r, Readable); err != nil {
