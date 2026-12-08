@@ -1,6 +1,7 @@
 package tcp
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +12,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const panicNilReadCallback = "tcp: nil read callback"
+const (
+	panicNilReadCallback  = "tcp: nil read callback"
+	panicNilWriteCallback = "tcp: nil write callback"
+)
+
+// ErrCanceled is passed to the callbacks of writes still pending when the
+// Conn is closed.
+var ErrCanceled = errors.New("tcp: write canceled")
+
+// writeRequest is a pending Write: the data not yet written and its callback.
+type writeRequest struct {
+	data []byte
+	cb   func(error)
+}
 
 // readBufSize is the size of the read buffer each Listener shares among its
 // connections.
@@ -30,7 +44,14 @@ type Conn struct {
 	// readBuf is shared with the other connections of the same Listener. That
 	// is safe because they all read on the loop's goroutine, one at a time,
 	// and onRead must not keep the data after it returns.
-	readBuf []byte
+	readBuf       []byte
+	writeRequests []*writeRequest // pending writes, oldest first
+	// writeErr is the first write error. Once set, every later Write fails
+	// with it.
+	writeErr error
+	// writeWatching reports whether Writable is subscribed. updateWritable
+	// keeps it true exactly while writeRequests is not empty.
+	writeWatching bool
 
 	onRead func(data []byte, err error)
 }
@@ -66,7 +87,8 @@ func newConn(loop *eventloop.Loop, fd int, remote unix.Sockaddr, readBuf []byte)
 	return &Conn{fd: fd, loop: loop, laddr: laddr, raddr: raddr, readBuf: readBuf}, nil
 }
 
-// Close closes the connection immediately.
+// Close closes the connection immediately. The callbacks of pending writes get
+// ErrCanceled, unless the loop is already closed.
 func (c *Conn) Close() error {
 	if c.fd == -1 {
 		return ErrClosed
@@ -74,6 +96,12 @@ func (c *Conn) Close() error {
 	fd := c.fd
 	c.fd = -1
 	c.onRead = nil
+	if !c.loop.IsClosed() {
+		c.failWriteRequests(ErrCanceled)
+	} else {
+		c.writeRequests = nil
+	}
+	c.writeWatching = false
 	err := errors.Join(c.loop.Unsubscribe(fd, eventloop.Readable), c.loop.Unsubscribe(fd, eventloop.Writable))
 	if cerr := unix.Close(fd); cerr != nil {
 		err = errors.Join(err, os.NewSyscallError("close", cerr))
@@ -107,17 +135,15 @@ func (c *Conn) onReadable() {
 		}
 		err = fmt.Errorf("read tcp %s->%s: %w", c.laddr, c.raddr, os.NewSyscallError("read", err))
 		onRead := c.onRead
-		closeErr := c.Close()
-		onRead(nil, errors.Join(err, closeErr))
+		// StopReading can only fail in Loop.Unsubscribe, which removes the
+		// subscription even when it fails, so the error needs no handling.
+		_ = c.StopReading()
+		onRead(nil, err)
 		return
 	}
 	if n == 0 {
-		// StopReading clears c.onRead, so keep the callback to report EOF.
 		onRead := c.onRead
-		if err := c.StopReading(); err != nil {
-			onRead(nil, errors.Join(err, c.Close()))
-			return
-		}
+		_ = c.StopReading()
 		onRead(nil, io.EOF)
 		return
 	}
@@ -128,10 +154,11 @@ func (c *Conn) onReadable() {
 // goroutine with each chunk of data. data is valid only until cb returns.
 //
 // When the peer closes its side, Conn stops reading and calls cb once with
-// io.EOF; the connection stays open until Close. On any other read error, Conn
-// closes the connection, then calls cb with the error.
+// io.EOF. On any other read error, Conn stops reading and calls cb once with
+// the error. In both cases the connection stays open until Close.
 //
-// Calling StartReading again replaces cb. StartReading panics if cb is nil.
+// After StopReading or Close, cb is not called again. Calling StartReading
+// again replaces cb. StartReading panics if cb is nil.
 func (c *Conn) StartReading(cb func(data []byte, err error)) error {
 	if cb == nil {
 		panic(panicNilReadCallback)
@@ -153,9 +180,114 @@ func (c *Conn) StopReading() error {
 	if c.fd == -1 {
 		return ErrClosed
 	}
+	c.onRead = nil
 	if err := c.loop.Unsubscribe(c.fd, eventloop.Readable); err != nil {
 		return fmt.Errorf("unsubscribe tcp %s->%s: %w", c.laddr, c.raddr, err)
 	}
-	c.onRead = nil
 	return nil
+}
+
+// onWritable runs when the socket is writable: it writes what it can, then
+// stops watching once nothing is left.
+func (c *Conn) onWritable() {
+	c.flush()
+	c.updateWritable()
+}
+
+// updateWritable subscribes to Writable while writes are pending and
+// unsubscribes once there are none. Call it after every flush. If Subscribe
+// fails, it fails the pending writes and later ones.
+func (c *Conn) updateWritable() {
+	if len(c.writeRequests) == 0 && c.writeWatching {
+		c.writeWatching = false
+		// Unsubscribe removes the subscription even when it fails, so
+		// nobody needs to act on the error.
+		_ = c.loop.Unsubscribe(c.fd, eventloop.Writable)
+		return
+	}
+	if len(c.writeRequests) > 0 && !c.writeWatching {
+		err := c.loop.Subscribe(c.fd, eventloop.Writable, c.onWritable)
+		if err != nil {
+			err = fmt.Errorf("subscribe tcp %s->%s: %w", c.laddr, c.raddr, err)
+			c.writeErr = err
+			c.failWriteRequests(err)
+			return
+		}
+		c.writeWatching = true
+	}
+}
+
+// Write writes a copy of data to the connection and calls cb when it is
+// written or fails. cb runs once, on the loop's goroutine, after Write
+// returns; if the loop is closed first, it never runs. If the Conn is closed
+// before data is written, cb gets ErrCanceled. After a write fails, every
+// later Write passes that error to cb.
+//
+// Write returns ErrClosed if the Conn is closed. It panics if cb is nil.
+func (c *Conn) Write(data []byte, cb func(error)) error {
+	if cb == nil {
+		panic(panicNilWriteCallback)
+	}
+	if c.fd == -1 {
+		return ErrClosed
+	}
+	if c.writeErr != nil {
+		err := c.writeErr
+		c.loop.Queue(func() { cb(err) })
+		return nil
+	}
+	if len(data) == 0 {
+		c.loop.Queue(func() { cb(nil) })
+		return nil
+	}
+	wasEmpty := len(c.writeRequests) == 0
+	c.writeRequests = append(c.writeRequests, &writeRequest{bytes.Clone(data), cb})
+	if !wasEmpty {
+		return nil
+	}
+	c.flush()
+	c.updateWritable()
+	return nil
+}
+
+// flush writes pending requests until the queue is empty or the socket would
+// block. On a write error, it records the error in writeErr and fails all
+// pending requests.
+func (c *Conn) flush() {
+	for len(c.writeRequests) > 0 {
+		wr := c.writeRequests[0]
+		for len(wr.data) > 0 {
+			var n int
+			var err error
+			if n, err = unix.Write(c.fd, wr.data); err != nil {
+				if errors.Is(err, unix.EAGAIN) {
+					return
+				}
+				if errors.Is(err, unix.EINTR) {
+					continue
+				}
+				err = fmt.Errorf("write tcp %s->%s: %w", c.laddr, c.raddr, os.NewSyscallError("write", err))
+				c.writeErr = err
+				c.failWriteRequests(err)
+				return
+			}
+			wr.data = wr.data[n:]
+			if len(wr.data) == 0 {
+				c.writeRequests[0] = nil
+				c.writeRequests = c.writeRequests[1:]
+				c.loop.Queue(func() {
+					wr.cb(nil)
+				})
+			}
+		}
+	}
+}
+
+// failWriteRequests empties the queue and queues each callback with err.
+func (c *Conn) failWriteRequests(err error) {
+	reqs := c.writeRequests
+	c.writeRequests = nil
+	for _, wr := range reqs {
+		c.loop.Queue(func() { wr.cb(err) })
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +24,12 @@ import (
 func fail(t *testing.T, loop *eventloop.Loop, format string, args ...any) {
 	t.Helper()
 	t.Errorf(format, args...)
+	loop.Stop()
+}
+
+func failErr(t *testing.T, loop *eventloop.Loop, err error) {
+	t.Helper()
+	t.Error(err)
 	loop.Stop()
 }
 
@@ -308,9 +315,9 @@ func TestConnReadEOFOnce(t *testing.T) {
 	}
 }
 
-// A reset makes read fail with ECONNRESET. A read error closes the conn before
-// cb runs, so Close in cb returns ErrClosed.
+// A reset makes read fail with ECONNRESET.
 func TestConnReadResetReportsECONNRESET(t *testing.T) {
+	var loop *eventloop.Loop
 	cbRuns := 0
 	var readErr, closeErr error
 	var wantPrefix string
@@ -325,7 +332,9 @@ func TestConnReadResetReportsECONNRESET(t *testing.T) {
 			cbRuns++
 			readErr = err
 			wantPrefix = fmt.Sprintf("read tcp %s->%s", conn.LocalAddr(), conn.RemoteAddr())
-			closeErr = conn.Close()
+			loop.AddTimeout(10*time.Millisecond, func() {
+				closeErr = conn.Close()
+			})
 		}
 		if err := conn.StartReading(cb); err != nil {
 			t.Error(err)
@@ -360,8 +369,8 @@ func TestConnReadResetReportsECONNRESET(t *testing.T) {
 	if readErr != nil && !strings.HasPrefix(readErr.Error(), wantPrefix) {
 		t.Errorf("cb err = %q, want prefix %q", readErr, wantPrefix)
 	}
-	if !errors.Is(closeErr, ErrClosed) {
-		t.Errorf("Close in cb = %v, want ErrClosed (a read error must close the conn)", closeErr)
+	if closeErr != nil {
+		t.Errorf("Close after read error = %v, want nil", closeErr)
 	}
 }
 
@@ -690,11 +699,751 @@ func TestConnMethodsReturnErrClosedAfterClose(t *testing.T) {
 		if err := conn.StopReading(); !errors.Is(err, ErrClosed) {
 			fail(t, loop, "conn.StopReading() = %v, want ErrClosed", err)
 		}
+		if err := conn.Write([]byte{0}, func(error) {}); !errors.Is(err, ErrClosed) {
+			fail(t, loop, "conn.Write() = %v, want ErrClosed", err)
+		}
 		if err := conn.Close(); !errors.Is(err, ErrClosed) {
 			fail(t, loop, "conn.Close() = %v, want ErrClosed", err)
 		}
 	})
 	if err := runWithTimeout(t, loop); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Closing a conn after its loop is closed is cleanup and must not panic, even
+// with writes still pending. Loop.Close dropped everything queued, so the
+// pending write callbacks are dropped too: they never run.
+func TestConnCloseAfterLoopCloseDropsPendingWrites(t *testing.T) {
+	var loop *eventloop.Loop
+	var serverConn *Conn
+	serverFD := -1
+	cbRuns := 0
+	onConn := func(conn *Conn) {
+		serverConn = conn
+		serverFD = conn.fd
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+			fail(t, loop, "fcntl(F_GETFD) after Close = %v, want EBADF", err)
+			return
+		}
+		buf := make([]byte, 1<<20)
+		if err := conn.Write(buf, func(err error) { cbRuns++ }); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		if len(conn.writeRequests) == 0 {
+			fail(t, loop, "len(conn.writeRequests = %d), want > 0", len(conn.writeRequests))
+			return
+		}
+		loop.Stop()
+	}
+	loop, _ = listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if serverConn == nil {
+		t.Fatal("onConn was not called")
+	}
+	if err := loop.Close(); err != nil {
+		t.Error(err)
+	}
+	fn := func() {
+		if err := serverConn.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	if r := testutil.RecoverPanic(fn); r != nil {
+		t.Errorf("Close panicked: %v", r)
+	}
+	if _, err := unix.FcntlInt(uintptr(serverFD), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+		t.Errorf("err = %v, want EBADF", err)
+	}
+	if cbRuns != 0 {
+		t.Errorf("write callback ran %d times, want 0", cbRuns)
+	}
+}
+
+// A small Write reaches the client, and cb runs once with nil. cb closes the
+// conn, so the client then reads EOF: Close sends the FIN after the data.
+func TestConnWriteDeliversData(t *testing.T) {
+	var loop *eventloop.Loop
+	sent := "hello"
+	cbRuns := 0
+	var cbErr error
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		cb := func(err error) {
+			cbRuns++
+			cbErr = err
+			if err := conn.Close(); err != nil {
+				failErr(t, loop, err)
+				return
+			}
+		}
+		if err := conn.Write([]byte(sent), cb); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+	}
+	loop, client := listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	received, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent != string(received) {
+		t.Errorf("client got %q, want %q", received, sent)
+	}
+	if cbRuns != 1 {
+		t.Errorf("cbRuns = %d, want 1", cbRuns)
+	}
+	if cbErr != nil {
+		t.Errorf("cbErr = %v, want nil", cbErr)
+	}
+}
+
+// Writes that cannot finish at once complete on Writable events. SO_SNDBUF is
+// shrunk so the kernel takes only a little at a time, and the writes have
+// uneven sizes so they end at odd offsets within a kernel write. Every byte
+// reaches the client once and in order, and each cb runs once, with nil, in
+// Write order. The last cb closes the conn, so the client reads EOF after the
+// data.
+func TestConnWriteLargePayloadArrivesInOrder(t *testing.T) {
+	sizes := []int{1, 1000, 64<<10 + 7, 3, 200 << 10, 1}
+	total := 0
+	for _, size := range sizes {
+		total += size
+	}
+	// The pattern repeats every 251 bytes. 251 is prime and divides none of
+	// the sizes, so writes delivered out of order change the stream.
+	sent := make([]byte, total)
+	for i := range sent {
+		sent[i] = byte(i % 251)
+	}
+
+	// Exported fields, so %v prints the error text, not a pointer.
+	type result struct {
+		Write int
+		Err   error
+	}
+	var loop *eventloop.Loop
+	var results []result
+	var watching bool
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 1000); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		offset := 0
+		for i, size := range sizes {
+			cb := func(err error) {
+				results = append(results, result{i, err})
+				// Close after the last cb, whatever the outcome: with
+				// nothing left subscribed, Run returns.
+				if len(results) == len(sizes) {
+					if err := conn.Close(); err != nil {
+						t.Error(err)
+					}
+				}
+			}
+			if err := conn.Write(sent[offset:offset+size], cb); err != nil {
+				failErr(t, loop, err)
+				return
+			}
+			offset += size
+		}
+		watching = conn.writeWatching
+	}
+	loop, client := listenAndDial(t, "127.0.0.1:0", onConn)
+
+	// The client must read while the loop runs: the data does not fit in the
+	// socket buffers. The goroutine only sets variables, never calls t, so it
+	// is harmless if it outlives a failed test.
+	var received []byte
+	var readErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if readErr = client.SetReadDeadline(time.Now().Add(3 * time.Second)); readErr != nil {
+			return
+		}
+		received, readErr = io.ReadAll(client)
+	})
+	err := runWithTimeout(t, loop)
+	wg.Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !watching {
+		t.Error("all writes finished at once; want some to wait for Writable")
+	}
+	if readErr != nil {
+		t.Errorf("client read: %v", readErr)
+	}
+	if !bytes.Equal(received, sent) {
+		i := 0
+		for i < min(len(received), len(sent)) && received[i] == sent[i] {
+			i++
+		}
+		t.Errorf("client got %d bytes, want %d; first difference at byte %d", len(received), len(sent), i)
+	}
+	want := make([]result, len(sizes))
+	for i := range want {
+		want[i] = result{Write: i}
+	}
+	if !slices.Equal(results, want) {
+		t.Errorf("cb results = %v, want %v", results, want)
+	}
+}
+
+// cb never runs inside Write: not for a write that completes at once, an empty
+// write, or a Write after a write error.
+func TestConnWriteCallbackRunsAfterWriteReturns(t *testing.T) {
+	tests := []struct {
+		name     string
+		data     []byte
+		writeErr error
+	}{
+		{"small", []byte{0}, nil},
+		{"empty", []byte{}, nil},
+		{"write-err", []byte{0}, errors.New("test write error")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var loop *eventloop.Loop
+			cbRuns := 0
+			var cbErr error
+			onConn := func(conn *Conn) {
+				t.Cleanup(func() {
+					if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+						t.Error(err)
+					}
+				})
+				returned := false
+				conn.writeErr = tt.writeErr
+				cb := func(err error) {
+					cbRuns++
+					cbErr = err
+					if !returned {
+						fail(t, loop, "cb called before Write returned")
+						return
+					}
+					if err := conn.Close(); err != nil {
+						failErr(t, loop, err)
+					}
+				}
+				if err := conn.Write(tt.data, cb); err != nil {
+					failErr(t, loop, err)
+					return
+				}
+				returned = true
+			}
+			loop, _ = listenAndDial(t, "127.0.0.1:0", onConn)
+			if err := runWithTimeout(t, loop); err != nil {
+				t.Fatal(err)
+			}
+			if cbErr != tt.writeErr {
+				t.Errorf("cb error = %v, want %v", cbErr, tt.writeErr)
+			}
+			if cbRuns != 1 {
+				t.Errorf("cb called %d times, want 1", cbRuns)
+			}
+		})
+	}
+}
+
+// Write(nil, cb) and Write([]byte{}, cb) return nil, and cb runs once
+// with nil. Nothing reaches the client.
+func TestConnWriteEmptyCallsCallback(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{"nil", nil},
+		{"empty", []byte{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var loop *eventloop.Loop
+			cbRuns := 0
+			var cbErr error
+			onConn := func(conn *Conn) {
+				t.Cleanup(func() {
+					if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+						t.Error(err)
+					}
+				})
+				cb := func(err error) {
+					cbRuns++
+					cbErr = err
+					if err := conn.Close(); err != nil {
+						failErr(t, loop, err)
+					}
+				}
+				if err := conn.Write(tt.data, cb); err != nil {
+					failErr(t, loop, err)
+					return
+				}
+			}
+			var client net.Conn
+			loop, client = listenAndDial(t, "127.0.0.1:0", onConn)
+			if err := runWithTimeout(t, loop); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if buf, err := io.ReadAll(client); err != nil || len(buf) != 0 {
+				t.Errorf("io.ReadAll = %q, %v, want no data, nil", buf, err)
+			}
+			if cbErr != nil {
+				t.Errorf("cb error = %v, want nil", cbErr)
+			}
+			if cbRuns != 1 {
+				t.Errorf("cbRuns = %d, want 1", cbRuns)
+			}
+		})
+	}
+}
+
+// A Write from a cb while an earlier write is still pending goes behind it.
+// A completes at once and B stays pending (SO_SNDBUF is shrunk), so A's cb
+// writes C while B is queued. The client gets A, B, C in order, and the cbs
+// run A, B, C.
+func TestConnWriteFromCallback(t *testing.T) {
+	sizes := []int{1, 5000, 10}
+	total := 0
+	for _, size := range sizes {
+		total += size
+	}
+	sent := make([]byte, total)
+	for i := range sent {
+		sent[i] = byte(i % 251)
+	}
+	var watching bool
+	var loop *eventloop.Loop
+	var order []string
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 1000); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		// send writes the next size bytes of sent, so the sends must run in
+		// order: send(2) runs in cbA, after send(1).
+		offset := 0
+		send := func(i int, cb func(err error)) {
+			size := sizes[i]
+			if err := conn.Write(sent[offset:offset+size], cb); err != nil {
+				failErr(t, loop, err)
+				return
+			}
+			offset += size
+		}
+		cbC := func(err error) {
+			if err != nil {
+				failErr(t, loop, err)
+				return
+			}
+			order = append(order, "C")
+			if err := conn.Close(); err != nil {
+				failErr(t, loop, err)
+			}
+		}
+		cbB := func(err error) {
+			if err != nil {
+				failErr(t, loop, err)
+				return
+			}
+			order = append(order, "B")
+		}
+		cbA := func(err error) {
+			if err != nil {
+				failErr(t, loop, err)
+				return
+			}
+			order = append(order, "A")
+			watching = conn.writeWatching
+			send(2, cbC)
+		}
+		send(0, cbA)
+		send(1, cbB)
+	}
+	loop, client := listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	received, err := io.ReadAll(client)
+	if err != nil {
+		t.Errorf("client read: %v", err)
+	}
+	if !watching {
+		t.Errorf("conn wasn't watching Writable in cbA")
+	}
+	if !bytes.Equal(sent, received) {
+		i := 0
+		for i < min(len(sent), len(received)) && sent[i] == received[i] {
+			i++
+		}
+		t.Errorf("client got %d bytes, want %d; first difference at byte %d", len(received), len(sent), i)
+	}
+	want := []string{"A", "B", "C"}
+	if !slices.Equal(order, want) {
+		t.Errorf("order = %v, want %v", order, want)
+	}
+}
+
+// Write copies data, so the caller can reuse the buffer once Write returns.
+// The test writes a buffer that stays pending, overwrites the buffer after
+// Write returns, and the client still gets the original bytes.
+func TestConnWriteCopiesData(t *testing.T) {
+	var loop *eventloop.Loop
+	var sent []byte
+	var watching bool
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		cb := func(err error) {
+			if err != nil {
+				failErr(t, loop, err)
+			}
+			// Close even after an error, so the client's read ends.
+			if err := conn.Close(); err != nil {
+				t.Error(err)
+			}
+		}
+		buf := make([]byte, 1000)
+		for i := range buf {
+			buf[i] = byte(i % 251)
+		}
+		sent = bytes.Clone(buf)
+		if err := conn.Write(buf, cb); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		watching = conn.writeWatching
+		for i := range buf {
+			buf[i] = 'x'
+		}
+	}
+	loop, client := listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	received, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatalf("client read: %v", err)
+	}
+	if !watching {
+		t.Error("all writes finished at once; want some to wait for Writable")
+	}
+	if !bytes.Equal(received, sent) {
+		i := 0
+		for i < min(len(sent), len(received)) && sent[i] == received[i] {
+			i++
+		}
+		t.Errorf("client got %d bytes, want %d; first difference at byte %d", len(received), len(sent), i)
+	}
+}
+
+// Queue several writes that stay pending (SO_SNDBUF is shrunk), then Close.
+// Each cb runs once with ErrCanceled, after Close returns.
+func TestConnCloseCancelsPendingWrites(t *testing.T) {
+	// Exported fields, so %v prints the error text, not a pointer.
+	type result struct {
+		Err        error
+		AfterClose bool
+	}
+	var loop *eventloop.Loop
+	var results []result
+	n := 10
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		closed := false
+		cb := func(err error) {
+			results = append(results, result{err, closed})
+		}
+		buf := make([]byte, 1000)
+		for i := range buf {
+			buf[i] = byte(i % 251)
+		}
+		for range n {
+			if err := conn.Write(buf, cb); err != nil {
+				failErr(t, loop, err)
+				return
+			}
+		}
+		if len(conn.writeRequests) != n {
+			fail(t, loop, "len(conn.writeRequests) = %d, want %d", len(conn.writeRequests), n)
+			return
+		}
+		if err := conn.Close(); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		closed = true
+	}
+	loop, _ = listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	want := make([]result, n)
+	for i := range want {
+		want[i] = result{ErrCanceled, true}
+	}
+	if !slices.Equal(results, want) {
+		t.Errorf("cb results = %v, want %v", results, want)
+	}
+}
+
+// A write error fails every pending write with that error, and the conn stays
+// open: closing it is up to the owner. The client closes with SO_LINGER 0,
+// which sends a RST, so the server's next write fails. A Write made after the
+// error fails with the same error.
+func TestConnWriteResetFailsPendingWrites(t *testing.T) {
+	// Exported fields, so %v prints the error text, not a pointer.
+	type result struct {
+		Err        error
+		ConnClosed bool
+	}
+	var loop *eventloop.Loop
+	var client net.Conn
+	var results []result // the pending writes
+	var later []result   // the Write made after the error
+	n := 10
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		buf := make([]byte, 1000)
+		for i := range buf {
+			buf[i] = byte(i % 251)
+		}
+		laterCB := func(err error) {
+			later = append(later, result{err, conn.fd == -1})
+			if err := conn.Close(); err != nil {
+				failErr(t, loop, err)
+			}
+		}
+		cb := func(err error) {
+			results = append(results, result{err, conn.fd == -1})
+			if len(results) > 1 {
+				return
+			}
+			// The first failure: writeErr is set and the queue is empty, so
+			// this Write takes the sticky-error path. Its cb is queued after
+			// the other pending cbs, so it runs last and closes the conn.
+			if err := conn.Write(buf, laterCB); err != nil {
+				failErr(t, loop, err)
+			}
+		}
+		for range n {
+			if err := conn.Write(buf, cb); err != nil {
+				failErr(t, loop, err)
+				return
+			}
+		}
+		if len(conn.writeRequests) != n {
+			fail(t, loop, "len(conn.writeRequests) = %d, want %d", len(conn.writeRequests), n)
+			return
+		}
+		if err := client.(*net.TCPConn).SetLinger(0); err != nil {
+			fail(t, loop, "client SetLinger(0) = %v", err)
+			return
+		}
+		if err := client.Close(); err != nil {
+			fail(t, loop, "client Close = %v", err)
+			return
+		}
+	}
+	loop, client = listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != n {
+		t.Fatalf("%d pending cbs ran, want %d: %v", len(results), n, results)
+	}
+	// macOS reports EPIPE for the first write after a RST. Linux may report
+	// ECONNRESET instead.
+	for i, r := range results {
+		if !errors.Is(r.Err, unix.EPIPE) && !errors.Is(r.Err, unix.ECONNRESET) || r.ConnClosed {
+			t.Errorf("results[%d] = %v, want EPIPE or ECONNRESET with the conn open", i, r)
+		}
+		if r.Err != results[0].Err {
+			t.Errorf("results[%d].Err = %v, want the same error value as results[0]", i, r.Err)
+		}
+	}
+	// Compare error values, not text: a write that is retried fails with a new
+	// error that prints the same.
+	switch {
+	case len(later) != 1:
+		t.Errorf("later Write: cb ran %d times, want 1", len(later))
+	case later[0].Err != results[0].Err:
+		t.Errorf("later Write: cb got a new error %v, want the pending writes' error value", later[0].Err)
+	case later[0].ConnClosed:
+		t.Error("later Write: conn closed in cb, want open")
+	}
+}
+
+// Once the queue is drained, the Writable subscription is gone, so it no
+// longer keeps Run running. The write needs Writable events, and the conn
+// stays open until Run returns, so Run must return on its own.
+func TestConnWriteUnsubscribesWhenDrained(t *testing.T) {
+	var loop *eventloop.Loop
+	var serverConn *Conn
+	var sent []byte
+	var watching bool
+	var cbRuns int
+	var cbErr error
+	onConn := func(conn *Conn) {
+		serverConn = conn
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		sent = make([]byte, 1000)
+		for i := range sent {
+			sent[i] = byte(i % 251)
+		}
+		cb := func(err error) {
+			cbRuns++
+			cbErr = err
+		}
+		if err := conn.Write(sent, cb); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		watching = conn.writeWatching
+	}
+	loop, client := listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if serverConn == nil {
+		t.Fatal("serverConn is nil")
+	}
+	if !watching {
+		t.Error("all writes finished at once; want some to wait for Writable")
+	}
+	if serverConn.writeWatching {
+		t.Error("serverConn.writeWatching = true, want false")
+	}
+	if err := serverConn.Close(); err != nil {
+		t.Errorf("serverConn.Close = %v, want nil", err)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	received, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatalf("client read: %v", err)
+	}
+	if !bytes.Equal(sent, received) {
+		i := 0
+		for i < len(received) && i < len(sent) && received[i] == sent[i] {
+			i++
+		}
+		t.Errorf("read %d bytes, sent %d; first difference at byte %d", len(received), len(sent), i)
+	}
+	if cbRuns != 1 {
+		t.Errorf("cbRuns = %d, want 1", cbRuns)
+	}
+	if cbErr != nil {
+		t.Errorf("cbErr = %v, want nil", cbErr)
+	}
+}
+
+// Write(data, nil) panics with panicNilWriteCallback, even on a closed conn:
+// a nil cb is a programmer error, checked before the conn's state. The panic
+// is recovered inside onConn, so it never unwinds through the loop.
+func TestConnWritePanicsWithNilCallback(t *testing.T) {
+	tests := []struct {
+		name       string
+		closeFirst bool
+	}{
+		{"open", false},
+		{"closed", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var loop *eventloop.Loop
+			var r any
+			onConn := func(conn *Conn) {
+				t.Cleanup(func() {
+					if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+						t.Error(err)
+					}
+				})
+				if tt.closeFirst {
+					if err := conn.Close(); err != nil {
+						failErr(t, loop, err)
+						return
+					}
+				}
+				fn := func() {
+					if err := conn.Write([]byte{0}, nil); err != nil {
+						fail(t, loop, "conn.Write(data, nil) = %v, want panic", err)
+					}
+				}
+				r = testutil.RecoverPanic(fn)
+			}
+			loop, _ = listenAndDial(t, "127.0.0.1:0", onConn)
+			if err := runWithTimeout(t, loop); err != nil {
+				t.Fatal(err)
+			}
+			if r != panicNilWriteCallback {
+				t.Errorf("conn.Write(data, nil) panicked with %v, want %v", r, panicNilWriteCallback)
+			}
+		})
 	}
 }
