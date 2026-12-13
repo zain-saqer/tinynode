@@ -705,6 +705,9 @@ func TestConnMethodsReturnErrClosedAfterClose(t *testing.T) {
 		if err := conn.Close(); !errors.Is(err, ErrClosed) {
 			fail(t, loop, "conn.Close() = %v, want ErrClosed", err)
 		}
+		if err := conn.CloseWrite(func(error) {}); !errors.Is(err, ErrClosed) {
+			fail(t, loop, "conn.CloseWrite() = %v, want ErrClosed", err)
+		}
 	})
 	if err := runWithTimeout(t, loop); err != nil {
 		t.Fatal(err)
@@ -1443,6 +1446,606 @@ func TestConnWritePanicsWithNilCallback(t *testing.T) {
 			}
 			if r != panicNilWriteCallback {
 				t.Errorf("conn.Write(data, nil) panicked with %v, want %v", r, panicNilWriteCallback)
+			}
+		})
+	}
+}
+
+// CloseWrite with nothing pending: the client reads EOF, and cb runs once with
+// nil, after CloseWrite returns.
+func TestConnCloseWriteSendsEOF(t *testing.T) {
+	var loop *eventloop.Loop
+	var client net.Conn
+	var closeWriteErr error
+	var cbRuns int
+	onConn := func(conn *Conn) {
+		// Close only after the client has read, so its EOF can only come from
+		// CloseWrite, not from Close.
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		returned := false
+		cb := func(err error) {
+			cbRuns++
+			if !returned {
+				fail(t, loop, "CloseWrite callback ran before CloseWrite returned")
+				return
+			}
+			closeWriteErr = err
+		}
+		if err := conn.CloseWrite(cb); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		returned = true
+	}
+	loop, client = listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 100)
+	if n, err := client.Read(buf); n != 0 || !errors.Is(err, io.EOF) {
+		t.Errorf("client.Read = %d, %v, want 0, io.EOF", n, err)
+	}
+	if cbRuns != 1 {
+		t.Errorf("CloseWrite callback runs = %d, want 1", cbRuns)
+	}
+	if closeWriteErr != nil {
+		t.Errorf("CloseWrite callback error = %v, want nil", closeWriteErr)
+	}
+}
+
+// Write more than a shrunk send buffer holds, so writes are pending, then call
+// CloseWrite. The client reads all the data, in order, then EOF. The write
+// callback runs before the CloseWrite callback, and both get nil.
+//
+// The client reads only after the loop stops, so sent must fit in its receive
+// buffer, or the queue never drains and the loop times out.
+func TestConnCloseWriteSendsPendingWritesBeforeEOF(t *testing.T) {
+	var loop *eventloop.Loop
+	sent := make([]byte, 1000)
+	var watching bool
+	var events []string
+	for i := range sent {
+		sent[i] = byte(i % 251)
+	}
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		writeCb := func(err error) {
+			events = append(events, "write cb")
+			if err != nil {
+				fail(t, loop, "Write callback error = %v, want nil", err)
+			}
+		}
+		if err := conn.Write(sent, writeCb); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		watching = conn.writeWatching
+		closeWriteCb := func(err error) {
+			events = append(events, "close write cb")
+			if err != nil {
+				fail(t, loop, "CloseWrite callback error = %v, want nil", err)
+			}
+		}
+		if err := conn.CloseWrite(closeWriteCb); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+	}
+	loop, client := listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if !watching {
+		t.Error("all writes finished at once; want some to wait for Writable")
+	}
+	want := []string{"write cb", "close write cb"}
+	if !slices.Equal(events, want) {
+		t.Errorf("events = %q, want %q", events, want)
+	}
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	received, err := io.ReadAll(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(received, sent) {
+		i := 0
+		for i < min(len(sent), len(received)) && sent[i] == received[i] {
+			i++
+		}
+		t.Fatalf("read %d bytes, sent %d; first difference at byte %d", len(received), len(sent), i)
+	}
+}
+
+// After CloseWrite, the conn still reads what the client sends, then io.EOF.
+// The client sends only after the CloseWrite callback ran, so the data arrives
+// after the server's FIN: a real half-close.
+func TestConnReadAfterCloseWrite(t *testing.T) {
+	var loop *eventloop.Loop
+	sent := make([]byte, 1000)
+	for i := range sent {
+		sent[i] = byte(i % 251)
+	}
+	var received []byte
+	gotEOF := false
+	closed := make(chan struct{})
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		closeWriteCb := func(err error) {
+			close(closed)
+			if err != nil {
+				fail(t, loop, "CloseWrite callback error = %v, want nil", err)
+				return
+			}
+			cb := func(data []byte, err error) {
+				if gotEOF {
+					fail(t, loop, "Read callback ran after io.EOF with %d bytes, %v", len(data), err)
+					return
+				}
+				if errors.Is(err, io.EOF) {
+					gotEOF = true
+					return
+				}
+				if err != nil {
+					fail(t, loop, "Read callback error = %v, want nil", err)
+					return
+				}
+				received = append(received, data...)
+			}
+			if err := conn.StartReading(cb); err != nil {
+				failErr(t, loop, err)
+				return
+			}
+		}
+		if err := conn.CloseWrite(closeWriteCb); err != nil {
+			failErr(t, loop, err)
+		}
+	}
+	loop, client := listenAndDial(t, "127.0.0.1:0", onConn)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			t.Error("client goroutine timed out waiting for CloseWrite")
+			return
+		}
+		if _, err := client.Write(sent); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := client.(*net.TCPConn).CloseWrite(); err != nil {
+			t.Error(err)
+			return
+		}
+	})
+	defer wg.Wait()
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if !gotEOF {
+		t.Error("server did not see EOF")
+	}
+	if !bytes.Equal(received, sent) {
+		i := 0
+		for i < min(len(sent), len(received)) && sent[i] == received[i] {
+			i++
+		}
+		t.Fatalf("read %d bytes, sent %d; first difference at byte %d", len(received), len(sent), i)
+	}
+}
+
+// checkWriteClosed checks that Write and CloseWrite return ErrWriteClosed and
+// never run their callbacks.
+func checkWriteClosed(t *testing.T, loop *eventloop.Loop, conn *Conn) {
+	t.Helper()
+	writeCb := func(error) {
+		fail(t, loop, "Write callback ran after CloseWrite")
+	}
+	if err := conn.Write([]byte{0}, writeCb); !errors.Is(err, ErrWriteClosed) {
+		fail(t, loop, "conn.Write() = %v, want ErrWriteClosed", err)
+	}
+	closeWriteCb := func(error) {
+		fail(t, loop, "second CloseWrite callback ran")
+	}
+	if err := conn.CloseWrite(closeWriteCb); !errors.Is(err, ErrWriteClosed) {
+		fail(t, loop, "second conn.CloseWrite() = %v, want ErrWriteClosed", err)
+	}
+}
+
+// After CloseWrite, Write and a second CloseWrite return ErrWriteClosed and
+// never run their callbacks. Cases: while writes are pending, and after the
+// CloseWrite callback ran. The client reads only the data written before.
+func TestConnWriteAfterCloseWriteReturnsErrWriteClosed(t *testing.T) {
+	tests := []struct {
+		name string
+		// setup reaches the state under test and returns the data the client
+		// should read.
+		setup func(*testing.T, *eventloop.Loop, *Conn) []byte
+	}{
+		{
+			name: "while writes are pending",
+			setup: func(t *testing.T, loop *eventloop.Loop, conn *Conn) []byte {
+				sent := make([]byte, 1000)
+				for i := range sent {
+					sent[i] = byte(i % 251)
+				}
+				if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+					fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+					return sent
+				}
+				writeCb := func(err error) {
+					if err != nil {
+						fail(t, loop, "Write callback error = %v, want nil", err)
+					}
+				}
+				if err := conn.Write(sent, writeCb); err != nil {
+					failErr(t, loop, err)
+					return sent
+				}
+				if !conn.writeWatching {
+					fail(t, loop, "all writes finished at once; want some to wait for Writable")
+					return sent
+				}
+				closeWriteCb := func(err error) {
+					if err != nil {
+						fail(t, loop, "CloseWrite callback error = %v, want nil", err)
+					}
+				}
+				if err := conn.CloseWrite(closeWriteCb); err != nil {
+					failErr(t, loop, err)
+					return sent
+				}
+				checkWriteClosed(t, loop, conn)
+				return sent
+			},
+		},
+		{
+			name: "after CloseWrite finished",
+			setup: func(t *testing.T, loop *eventloop.Loop, conn *Conn) []byte {
+				cb := func(err error) {
+					if err != nil {
+						failErr(t, loop, err)
+						return
+					}
+					checkWriteClosed(t, loop, conn)
+				}
+				if err := conn.CloseWrite(cb); err != nil {
+					failErr(t, loop, err)
+				}
+				return nil
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var loop *eventloop.Loop
+			var sent []byte
+			onConn := func(conn *Conn) {
+				t.Cleanup(func() {
+					if err := conn.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+				sent = tt.setup(t, loop, conn)
+			}
+			loop, client := listenAndDial(t, "127.0.0.1:0", onConn)
+			if err := runWithTimeout(t, loop); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			received, err := io.ReadAll(client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(received, sent) {
+				i := 0
+				for i < min(len(sent), len(received)) && sent[i] == received[i] {
+					i++
+				}
+				t.Fatalf("read %d bytes, sent %d; first difference at byte %d", len(received), len(sent), i)
+			}
+		})
+	}
+}
+
+// Close while a CloseWrite waits for pending writes: the write callback, then
+// the CloseWrite callback, get ErrCanceled, once each.
+func TestConnCloseCancelsPendingCloseWrite(t *testing.T) {
+	var loop *eventloop.Loop
+	var events []string
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		writeCb := func(err error) {
+			events = append(events, "write cb")
+			if !errors.Is(err, ErrCanceled) {
+				fail(t, loop, "Write callback error = %v, want ErrCanceled", err)
+			}
+		}
+		buf := make([]byte, 1000)
+		if err := conn.Write(buf, writeCb); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		if !conn.writeWatching {
+			fail(t, loop, "all writes finished at once; want some to wait for Writable")
+			return
+		}
+		closeWriteCb := func(err error) {
+			events = append(events, "close write cb")
+			if !errors.Is(err, ErrCanceled) {
+				fail(t, loop, "CloseWrite callback error = %v, want ErrCanceled", err)
+			}
+		}
+		if err := conn.CloseWrite(closeWriteCb); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		if err := conn.Close(); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		events = append(events, "close")
+	}
+	loop, _ = listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"close", "write cb", "close write cb"}
+	if !slices.Equal(events, want) {
+		t.Errorf("got events = %q, want %q", events, want)
+	}
+}
+
+// The client resets while a CloseWrite waits for pending writes: the CloseWrite
+// callback gets the same error as the write callback.
+func TestConnResetFailsPendingCloseWrite(t *testing.T) {
+	var loop *eventloop.Loop
+	var client net.Conn
+	var writeCbErr error
+	var closeWriteCbErr error
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		buf := make([]byte, 1000)
+		if err := conn.Write(buf, func(err error) { writeCbErr = err }); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		if !conn.writeWatching {
+			fail(t, loop, "all writes finished at once; want some to wait for Writable")
+			return
+		}
+		if err := conn.CloseWrite(func(err error) { closeWriteCbErr = err }); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		if err := client.(*net.TCPConn).SetLinger(0); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		if err := client.Close(); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+	}
+	loop, client = listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(writeCbErr, unix.EPIPE) && !errors.Is(writeCbErr, unix.ECONNRESET) {
+		t.Fatalf("write callback err = %v, want EPIPE or ECONNRESET", writeCbErr)
+	}
+	if writeCbErr != closeWriteCbErr {
+		t.Errorf("CloseWrite callback err = %v, want the write error %v", closeWriteCbErr, writeCbErr)
+	}
+}
+
+// A write fails before CloseWrite is called: CloseWrite returns nil and its
+// callback gets the write error. After that, Write returns ErrWriteClosed.
+func TestConnCloseWriteAfterWriteErrorReportsIt(t *testing.T) {
+	var loop *eventloop.Loop
+	var client net.Conn
+	writeCbRuns := 0
+	closeWriteCbRuns := 0
+	onConn := func(conn *Conn) {
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		if err := client.(*net.TCPConn).SetLinger(0); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		if err := client.Close(); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		writeCb := func(writeErr error) {
+			writeCbRuns++
+			if !errors.Is(writeErr, unix.EPIPE) && !errors.Is(writeErr, unix.ECONNRESET) {
+				fail(t, loop, "write callback err = %v, want EPIPE or ECONNRESET", writeErr)
+				return
+			}
+			closeWriteCb := func(closeWriteErr error) {
+				closeWriteCbRuns++
+				if closeWriteErr != writeErr {
+					fail(t, loop, "CloseWrite callback err = %v, want %v", closeWriteErr, writeErr)
+					return
+				}
+				if err := conn.Write([]byte{0}, func(error) {}); !errors.Is(err, ErrWriteClosed) {
+					fail(t, loop, "Write after CloseWrite returns %v, want ErrWriteClosed", err)
+					return
+				}
+			}
+			if err := conn.CloseWrite(closeWriteCb); err != nil {
+				failErr(t, loop, err)
+				return
+			}
+		}
+		buf := make([]byte, 1000)
+		if err := conn.Write(buf, writeCb); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+	}
+	loop, client = listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if writeCbRuns != 1 {
+		t.Errorf("write callback ran %d times, want 1", writeCbRuns)
+	}
+	if closeWriteCbRuns != 1 {
+		t.Errorf("CloseWrite callback ran %d times, want 1", closeWriteCbRuns)
+	}
+}
+
+// Closing a conn after its loop is closed must not panic with a CloseWrite
+// pending. The CloseWrite callback never runs.
+func TestConnCloseAfterLoopCloseDropsPendingCloseWrite(t *testing.T) {
+	var loop *eventloop.Loop
+	var serverConn *Conn
+	closeWriteCbRuns := 0
+	onConn := func(conn *Conn) {
+		serverConn = conn
+		t.Cleanup(func() {
+			if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+				t.Error(err)
+			}
+		})
+		if err := unix.SetsockoptInt(conn.fd, unix.SOL_SOCKET, unix.SO_SNDBUF, 100); err != nil {
+			fail(t, loop, "setsockopt(SO_SNDBUF) = %v", err)
+			return
+		}
+		buf := make([]byte, 1000)
+		if err := conn.Write(buf, func(error) {}); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		if !conn.writeWatching {
+			fail(t, loop, "all writes finished at once; want some to wait for Writable")
+			return
+		}
+		closeWriteCb := func(error) { closeWriteCbRuns++ }
+		if err := conn.CloseWrite(closeWriteCb); err != nil {
+			failErr(t, loop, err)
+			return
+		}
+		loop.Stop()
+	}
+	loop, _ = listenAndDial(t, "127.0.0.1:0", onConn)
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	if serverConn == nil {
+		t.Fatal("onConn was not called")
+	}
+	if serverConn.writeState != writeClosing {
+		t.Fatalf("serverConn.writeState = %v, want writeClosing", serverConn.writeState)
+	}
+	if err := loop.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fn := func() {
+		if err := serverConn.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	if r := testutil.RecoverPanic(fn); r != nil {
+		t.Errorf("serverConn.Close panicked = %v, want no panic", r)
+	}
+	if closeWriteCbRuns != 0 {
+		t.Errorf("CloseWrite callback ran %d times, want 0", closeWriteCbRuns)
+	}
+}
+
+// CloseWrite(nil) panics with panicNilCloseWriteCallback, on an open and on a
+// closed conn.
+func TestConnCloseWritePanicsWithNilCallback(t *testing.T) {
+	tests := []struct {
+		name  string
+		setup func(*testing.T, *eventloop.Loop, *Conn)
+	}{
+		{
+			name:  "open",
+			setup: func(*testing.T, *eventloop.Loop, *Conn) {},
+		},
+		{
+			name: "closed",
+			setup: func(t *testing.T, loop *eventloop.Loop, conn *Conn) {
+				if err := conn.Close(); err != nil {
+					failErr(t, loop, err)
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var loop *eventloop.Loop
+			var r any
+			onConn := func(conn *Conn) {
+				t.Cleanup(func() {
+					if err := conn.Close(); err != nil && !errors.Is(err, ErrClosed) {
+						t.Error(err)
+					}
+				})
+				tt.setup(t, loop, conn)
+				fn := func() {
+					if err := conn.CloseWrite(nil); err != nil {
+						fail(t, loop, "conn.CloseWrite(nil) = %v, want panic", err)
+					}
+				}
+				r = testutil.RecoverPanic(fn)
+			}
+			loop, _ = listenAndDial(t, "127.0.0.1:0", onConn)
+			if err := runWithTimeout(t, loop); err != nil {
+				t.Fatal(err)
+			}
+			if r != panicNilCloseWriteCallback {
+				t.Errorf("conn.CloseWrite(nil) panicked with %v, want %q", r, panicNilCloseWriteCallback)
 			}
 		})
 	}

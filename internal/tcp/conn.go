@@ -13,13 +13,40 @@ import (
 )
 
 const (
-	panicNilReadCallback  = "tcp: nil read callback"
-	panicNilWriteCallback = "tcp: nil write callback"
+	panicNilReadCallback       = "tcp: nil read callback"
+	panicNilWriteCallback      = "tcp: nil write callback"
+	panicNilCloseWriteCallback = "tcp: nil close write callback"
 )
 
-// ErrCanceled is passed to the callbacks of writes still pending when the
-// Conn is closed.
+// ErrCanceled is passed to the callbacks of writes, and of a CloseWrite, still
+// pending when the Conn is closed.
 var ErrCanceled = errors.New("tcp: write canceled")
+
+// ErrWriteClosed is returned by Write and CloseWrite after CloseWrite has been
+// called.
+var ErrWriteClosed = errors.New("tcp: write side closed")
+
+// writeState is the state of a Conn's write side. It only moves forward.
+type writeState int
+
+const (
+	writeOpen    writeState = iota
+	writeClosing            // CloseWrite called, writes still pending
+	writeClosed             // CloseWrite finished, with or without an error
+)
+
+func (s writeState) String() string {
+	switch s {
+	case writeOpen:
+		return "writeOpen"
+	case writeClosing:
+		return "writeClosing"
+	case writeClosed:
+		return "writeClosed"
+	default:
+		return fmt.Sprintf("writeState(%d)", int(s))
+	}
+}
 
 // writeRequest is a pending Write: the data not yet written and its callback.
 type writeRequest struct {
@@ -52,6 +79,8 @@ type Conn struct {
 	// writeWatching reports whether Writable is subscribed. updateWritable
 	// keeps it true exactly while writeRequests is not empty.
 	writeWatching bool
+	writeState    writeState
+	closeWriteCb  func(error) // callback of a pending CloseWrite
 
 	onRead func(data []byte, err error)
 }
@@ -87,8 +116,8 @@ func newConn(loop *eventloop.Loop, fd int, remote unix.Sockaddr, readBuf []byte)
 	return &Conn{fd: fd, loop: loop, laddr: laddr, raddr: raddr, readBuf: readBuf}, nil
 }
 
-// Close closes the connection immediately. The callbacks of pending writes get
-// ErrCanceled, unless the loop is already closed.
+// Close closes the connection immediately. The callbacks of pending writes, and
+// of a pending CloseWrite, get ErrCanceled, unless the loop is already closed.
 func (c *Conn) Close() error {
 	if c.fd == -1 {
 		return ErrClosed
@@ -98,10 +127,13 @@ func (c *Conn) Close() error {
 	c.onRead = nil
 	if !c.loop.IsClosed() {
 		c.failWriteRequests(ErrCanceled)
-	} else {
-		c.writeRequests = nil
+		if c.writeState == writeClosing {
+			c.finishCloseWrite(ErrCanceled)
+		}
 	}
+	c.writeRequests = nil
 	c.writeWatching = false
+	c.closeWriteCb = nil
 	err := errors.Join(c.loop.Unsubscribe(fd, eventloop.Readable), c.loop.Unsubscribe(fd, eventloop.Writable))
 	if cerr := unix.Close(fd); cerr != nil {
 		err = errors.Join(err, os.NewSyscallError("close", cerr))
@@ -188,10 +220,11 @@ func (c *Conn) StopReading() error {
 }
 
 // onWritable runs when the socket is writable: it writes what it can, then
-// stops watching once nothing is left.
+// stops watching once nothing is left and finishes a pending CloseWrite.
 func (c *Conn) onWritable() {
 	c.flush()
 	c.updateWritable()
+	c.maybeFinishCloseWrite()
 }
 
 // updateWritable subscribes to Writable while writes are pending and
@@ -223,13 +256,17 @@ func (c *Conn) updateWritable() {
 // before data is written, cb gets ErrCanceled. After a write fails, every
 // later Write passes that error to cb.
 //
-// Write returns ErrClosed if the Conn is closed. It panics if cb is nil.
+// Write returns ErrClosed if the Conn is closed, and ErrWriteClosed if
+// CloseWrite has been called. It panics if cb is nil.
 func (c *Conn) Write(data []byte, cb func(error)) error {
 	if cb == nil {
 		panic(panicNilWriteCallback)
 	}
 	if c.fd == -1 {
 		return ErrClosed
+	}
+	if c.writeState != writeOpen {
+		return ErrWriteClosed
 	}
 	if c.writeErr != nil {
 		err := c.writeErr
@@ -290,4 +327,61 @@ func (c *Conn) failWriteRequests(err error) {
 	for _, wr := range reqs {
 		c.loop.Queue(func() { wr.cb(err) })
 	}
+}
+
+// CloseWrite closes the write side once pending writes are written, so the peer
+// reads EOF after the data. Reading still works, and the Conn must still be
+// closed with Close.
+//
+// cb runs once, on the loop's goroutine, after CloseWrite returns; if the loop
+// is closed first, it never runs. cb gets nil once the write side is shut down,
+// or the error that prevented it: a write or shutdown error, or ErrCanceled if
+// the Conn is closed while writes are pending.
+//
+// CloseWrite returns ErrClosed if the Conn is closed, and ErrWriteClosed if
+// CloseWrite was already called; cb then never runs. It panics if cb is nil.
+func (c *Conn) CloseWrite(cb func(error)) error {
+	if cb == nil {
+		panic(panicNilCloseWriteCallback)
+	}
+	if c.fd == -1 {
+		return ErrClosed
+	}
+	if c.writeState != writeOpen {
+		return ErrWriteClosed
+	}
+	c.closeWriteCb = cb
+	c.writeState = writeClosing
+	c.maybeFinishCloseWrite()
+	return nil
+}
+
+// finishCloseWrite marks the write side closed and queues the CloseWrite
+// callback with err. Every path that completes a CloseWrite ends here.
+func (c *Conn) finishCloseWrite(err error) {
+	c.writeState = writeClosed
+	cb := c.closeWriteCb
+	c.closeWriteCb = nil
+	c.loop.Queue(func() { cb(err) })
+}
+
+// maybeFinishCloseWrite finishes a pending CloseWrite once no writes are left:
+// with writeErr if a write failed, else with the result of the shutdown.
+func (c *Conn) maybeFinishCloseWrite() {
+	if c.writeState != writeClosing || len(c.writeRequests) > 0 {
+		return
+	}
+	if c.writeErr != nil {
+		c.finishCloseWrite(c.writeErr)
+		return
+	}
+	c.finishCloseWrite(c.shutdownWrite())
+}
+
+// shutdownWrite sends FIN after the data already in the kernel's send buffer.
+func (c *Conn) shutdownWrite() error {
+	if err := unix.Shutdown(c.fd, unix.SHUT_WR); err != nil {
+		return fmt.Errorf("shutdown tcp %s->%s: %w", c.laddr, c.raddr, os.NewSyscallError("shutdown", err))
+	}
+	return nil
 }
