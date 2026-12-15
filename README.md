@@ -14,7 +14,7 @@ Work in progress. Planned milestones:
 
 - [x] **Event loop with timers:** a loop that runs due timers from a min-heap and exits when no work is left.
 - [x] **kqueue poller:** wait in `kevent` until a file descriptor is ready or the next timer is due.
-- [ ] **Non-blocking TCP:** `socket` / `bind` / `listen` / `accept`, buffered writes with backpressure, graceful close.
+- [x] **Non-blocking TCP:** `socket` / `bind` / `listen` / `accept`, reads, queued writes, half-close (`shutdown`), close.
 - [ ] **V8 bindings:** `log`, `setTimeout`, `net.createServer`, sockets, with Go errors thrown as JS errors.
 - [ ] **CLI:** `tinynode script.js` that behaves like `node` (exit codes, uncaught exceptions).
 - [ ] **Tests:** unit tests per package and an end-to-end test script.
@@ -25,7 +25,7 @@ Work in progress. Planned milestones:
 main.go             (planned) reads the script, creates the loop and V8, runs both
 internal/
   eventloop/        the event loop (the libuv part): timers, clock, polling
-  tcp/              (in progress) non-blocking TCP on top of the loop
+  tcp/              non-blocking TCP on top of the loop
   bindings/         (planned) the JavaScript API, built with V8 function templates
   testutil/         helpers shared by tests; imports no tinynode package
 ```
