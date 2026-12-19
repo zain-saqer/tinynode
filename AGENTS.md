@@ -3,8 +3,8 @@
 ## Why this project exists
 
 tinynode is a learning project. I'm building a small Node-like runtime in Go
-(V8 through v8go, a kqueue event loop, non-blocking TCP sockets) to learn how
-Node.js, libuv, TCP and Go work underneath.
+(goja as the JavaScript engine, a kqueue event loop, non-blocking TCP sockets)
+to learn how Node.js, libuv, TCP and Go work underneath.
 
 This is my second attempt. In the first one (`../tinynode`) an AI wrote most of
 the code and I learned too little. **This time I write the code myself.** Your
@@ -49,8 +49,8 @@ don't bury real bugs under style nits.
 
 - Explain the underlying concepts when they come up: event loop phases,
   level- vs edge-triggered polling, `kqueue`/`kevent`, monotonic clocks,
-  min-heaps, TCP backpressure and half-close, UTF-8 at chunk boundaries, cgo
-  and V8 isolates/contexts.
+  min-heaps, TCP backpressure and half-close, UTF-8 at chunk boundaries,
+  exposing Go to JavaScript (goja values, exceptions, the promise job queue).
 - Compare with the real thing: how Node.js, libuv or the Go standard library
   solve the same problem, and where tinynode differs.
 - Link to primary sources where useful: man pages (`man 2 kevent`), RFCs, the
