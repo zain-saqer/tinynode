@@ -203,6 +203,47 @@ func TestRequeuingCallbackDoesNotStarveTimers(t *testing.T) {
 	}
 }
 
+// The mirror of TestRequeuingCallbackDoesNotStarveTimers: a timer that keeps
+// rescheduling itself, and takes at least as long as its own delay, runs once
+// per iteration, so a queued callback still runs between two runs.
+//
+// Each run adds a new 1ms timer, then moves the fake clock forward 1ms to
+// stand for a slow callback, so the new timer is already due when the run
+// returns. runDueTimers must only run timers that were due at the start of
+// its pass (it collects them first, against the now read once per
+// iteration). If it kept running whatever is due by the live clock, the
+// second run would come before the queued callback, and in real code a slow
+// self-rescheduling timer would block fd events and queued callbacks forever.
+func TestReschedulingTimerDoesNotStarveQueue(t *testing.T) {
+	loop := newTestLoop(t)
+	offset := time.Duration(0)
+	loop.now = func() time.Duration { return offset }
+	var events []string
+	runs := 0
+	var tick Callback
+	tick = func() {
+		runs++
+		events = append(events, fmt.Sprintf("timer %d", runs))
+		if runs == 2 {
+			return
+		}
+		loop.AddTimeout(time.Millisecond, tick)
+		offset += time.Millisecond
+	}
+	loop.AddTimeout(time.Millisecond, tick)
+	loop.Queue(func() {
+		events = append(events, "queue")
+	})
+	offset = time.Millisecond // the first timer is due on the first iteration
+	if err := runWithTimeout(t, loop); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"timer 1", "queue", "timer 2"}
+	if !slices.Equal(events, want) {
+		t.Errorf("events = %v, want %v", events, want)
+	}
+}
+
 // Queue on the loop's goroutine while other goroutines Post: every callback
 // runs exactly once. Queue and Post both append to tasks, so this fails under
 // -race if Queue does not hold mu. Check that it does fail against an
